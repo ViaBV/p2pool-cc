@@ -164,7 +164,8 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
     if (!skip_new_tx_and_refs_if_legacy(r, share_type)) return false;
     if (r.left() < 4 + 4 + 4 + 4 + 16) return false;
     if (out_meta) {
-        memcpy(out_meta->abswork, r.p + 12, 16);
+        /* Python share_info: max_bits, bits, timestamp, absheight (4 each), abswork IntType(128) */
+        memcpy(out_meta->abswork, r.p + 16, 16);
         out_meta->has_abswork = true;
     }
     r.p += 4 + 4 + 4 + 4 + 16;
@@ -184,11 +185,7 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
     if (r.left() < 32) return false;
     memcpy(hash_link_state, r.p, 32);
     r.p += 32;
-    {
-        const uint8_t* suf;
-        size_t suflen;
-        if (!readVarstr(r, suf, suflen)) return false;
-    }
+    /* Python hash_link_type: extra_data is FixedStrType(0) — no bytes on wire (not a varstr). */
     if (!readVarint(r, hash_link_length)) return false;
     if (!readVarint(r, u)) return false;
     if (u > (r.left() / 32)) return false;
