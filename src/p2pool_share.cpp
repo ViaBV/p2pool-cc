@@ -555,15 +555,24 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
 
     uint256_t cur = start_w;
     for (int i = 0; i < max_shares; ++i) {
-        if (uint256_all_zero(cur)) break;
+        BN_CTX_start(ctx);
+        if (uint256_all_zero(cur)) {
+            BN_CTX_end(ctx);
+            break;
+        }
         StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
+        if (!tracker.get(cur, sw)) {
+            BN_CTX_end(ctx);
+            break;
+        }
         uint32_t sbits = 0;
         uint16_t don = 0;
         std::array<uint8_t, 20> pk{};
         if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
-                                                       net->p2pool_segwit_activation_version))
+                                                       net->p2pool_segwit_activation_version)) {
+            BN_CTX_end(ctx);
             break;
+        }
         uint256_t st = target_from_compact(sbits);
         BIGNUM* att = BN_CTX_get(ctx);
         target_to_avg_attempts(st, att, ctx);
@@ -587,8 +596,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             if (rem != 0) BN_sub_word(gap, rem);
             if (BN_is_zero(gap)) {
                 uint256_t parent;
-                if (!tracker.get_parent(cur, parent)) break;
+                if (!tracker.get_parent(cur, parent)) {
+                    BN_CTX_end(ctx);
+                    break;
+                }
                 cur = parent;
+                BN_CTX_end(ctx);
                 continue;
             }
             BIGNUM* gap_div = BN_CTX_get(ctx);
@@ -607,6 +620,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             BN_mul(don_add, gap_div, dw2, ctx);
             BN_div(don_add, nullptr, don_add, att_bn, ctx);
             BN_add(total_don, total_don, don_add);
+            BN_CTX_end(ctx);
             break;
         }
         if (!weights.count(scr)) weights[scr] = BN_new();
@@ -614,8 +628,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
         BN_add(total_w, total_w, tw2);
         BN_add(total_don, total_don, dw2);
         uint256_t parent;
-        if (!tracker.get_parent(cur, parent)) break;
+        if (!tracker.get_parent(cur, parent)) {
+            BN_CTX_end(ctx);
+            break;
+        }
         cur = parent;
+        BN_CTX_end(ctx);
     }
 
     BIGNUM* bn_subsidy = BN_CTX_get(ctx);
@@ -629,6 +647,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     std::map<std::vector<uint8_t>, int64_t> amounts;
     for (const auto& pr : weights) {
         if (BN_is_zero(total_w)) break;
+        BN_CTX_start(ctx);
         BIGNUM* part = BN_CTX_get(ctx);
         BN_mul(part, pr.second, bn_subsidy, ctx);
         BN_mul_word(part, 199);
@@ -637,6 +656,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
         int64_t amt = 0;
         if (!BN_is_zero(part)) amt = static_cast<int64_t>(BN_get_word(part));
         amounts[pr.first] = amt;
+        BN_CTX_end(ctx);
     }
     std::vector<uint8_t> finder = script_p2pkh20(pubkey_hash);
     amounts[finder] = amounts[finder] + tmpl->coinbase_value / 200;
@@ -734,7 +754,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     cb_script.insert(cb_script.end(), flags.begin(), flags.end());
     if (cb_script.size() > 100) cb_script.resize(100);
 
-    uint256_t max_net_t = max_target_python(pp.max_target_div_bits, ctx);
+    uint256_t max_net_t{};
+    {
+        BN_CTX_start(ctx);
+        max_net_t = max_target_python(pp.max_target_div_bits, ctx);
+        BN_CTX_end(ctx);
+    }
     uint256_t min_net_t{};
     uint256_t pre3 = max_net_t;
     if (static_cast<uint32_t>(height) >= pp.target_lookbehind && best.has_value()) {
@@ -745,25 +770,36 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
         if (tracker.get(near_h, swn) && tracker.get(far_h, swf) &&
             share_wire_extract_min_header_timestamp(swn.data(), swn.size(), &ts_near) &&
             share_wire_extract_min_header_timestamp(swf.data(), swf.size(), &ts_far)) {
+            BN_CTX_start(ctx);
             int64_t dt = (int64_t)ts_near - (int64_t)ts_far;
             if (dt <= 0) dt = 1;
             BIGNUM* sum_min_work = BN_CTX_get(ctx);
             BN_zero(sum_min_work);
             uint256_t c = near_h;
             for (uint32_t j = 0; j < pp.target_lookbehind; ++j) {
+                BN_CTX_start(ctx);
                 StoredShare sw;
-                if (!tracker.get(c, sw)) break;
+                if (!tracker.get(c, sw)) {
+                    BN_CTX_end(ctx);
+                    break;
+                }
                 uint32_t max_bc = 0;
                 if (!share_wire_extract_max_bits_compact(sw.data(), sw.size(), &max_bc,
-                                                         net->p2pool_segwit_activation_version))
+                                                         net->p2pool_segwit_activation_version)) {
+                    BN_CTX_end(ctx);
                     break;
+                }
                 uint256_t mt = target_from_compact(max_bc);
                 BIGNUM* a = BN_CTX_get(ctx);
                 target_to_avg_attempts(mt, a, ctx);
                 BN_add(sum_min_work, sum_min_work, a);
                 uint256_t p;
-                if (!tracker.get_parent(c, p)) break;
+                if (!tracker.get_parent(c, p)) {
+                    BN_CTX_end(ctx);
+                    break;
+                }
                 c = p;
+                BN_CTX_end(ctx);
             }
             BIGNUM* dtbn = BN_CTX_get(ctx);
             BN_set_word(dtbn, static_cast<BN_ULONG>(dt));
@@ -810,21 +846,28 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             }
             clip_bn_target(pre_clip, min_net_t, max_net_t, ctx);
             pre3 = bn_to_u256_le(pre_clip);
+            BN_CTX_end(ctx);
         }
     }
 
-    uint32_t max_b = floating_bits_from_target_upper_bound(pre3, ctx);
-    BIGNUM* pre3_bn = BN_CTX_get(ctx);
-    bn_from_u256_le(pre3, pre3_bn);
-    BIGNUM* lo_b = BN_CTX_get(ctx);
-    BN_copy(lo_b, pre3_bn);
-    BN_div_word(lo_b, 30u);
-    BIGNUM* dt_bn = BN_CTX_get(ctx);
-    bn_from_u256_le(block_target, dt_bn);
-    if (BN_cmp(dt_bn, lo_b) < 0) BN_copy(dt_bn, lo_b);
-    if (BN_cmp(dt_bn, pre3_bn) > 0) BN_copy(dt_bn, pre3_bn);
-    uint256_t clipped_desired = bn_to_u256_le(dt_bn);
-    uint32_t share_b = floating_bits_from_target_upper_bound(clipped_desired, ctx);
+    uint32_t max_b = 0;
+    uint32_t share_b = 0;
+    {
+        BN_CTX_start(ctx);
+        max_b = floating_bits_from_target_upper_bound(pre3, ctx);
+        BIGNUM* pre3_bn = BN_CTX_get(ctx);
+        bn_from_u256_le(pre3, pre3_bn);
+        BIGNUM* lo_b = BN_CTX_get(ctx);
+        BN_copy(lo_b, pre3_bn);
+        BN_div_word(lo_b, 30u);
+        BIGNUM* dt_bn = BN_CTX_get(ctx);
+        bn_from_u256_le(block_target, dt_bn);
+        if (BN_cmp(dt_bn, lo_b) < 0) BN_copy(dt_bn, lo_b);
+        if (BN_cmp(dt_bn, pre3_bn) > 0) BN_copy(dt_bn, pre3_bn);
+        uint256_t clipped_desired = bn_to_u256_le(dt_bn);
+        share_b = floating_bits_from_target_upper_bound(clipped_desired, ctx);
+        BN_CTX_end(ctx);
+    }
 
     uint32_t now_ts = static_cast<uint32_t>(std::time(nullptr));
     uint32_t prev_ts = now_ts;
@@ -837,25 +880,29 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
 
     uint32_t absheight = static_cast<uint32_t>(height + 1);
     uint8_t abswork[16]{};
-    BIGNUM* aw_prev = BN_CTX_get(ctx);
-    BN_zero(aw_prev);
-    if (best.has_value()) {
-        ShareChainMeta m;
-        if (tracker.get_meta(*best, m) && m.has_abswork) {
-            uint8_t be16[16];
-            for (int i = 0; i < 16; ++i) be16[i] = m.abswork[15 - i];
-            BN_bin2bn(be16, 16, aw_prev);
-        }
-    }
-    BIGNUM* aw_add = BN_CTX_get(ctx);
-    target_to_avg_attempts(target_from_compact(share_b), aw_add, ctx);
-    BN_add(aw_prev, aw_prev, aw_add);
     {
-        uint8_t be16[16]{};
-        int n = BN_num_bytes(aw_prev);
-        if (n > 16) n = 16;
-        if (n > 0) BN_bn2bin(aw_prev, be16 + (16 - n));
-        for (int i = 0; i < 16; ++i) abswork[i] = be16[15 - i];
+        BN_CTX_start(ctx);
+        BIGNUM* aw_prev = BN_CTX_get(ctx);
+        BN_zero(aw_prev);
+        if (best.has_value()) {
+            ShareChainMeta m;
+            if (tracker.get_meta(*best, m) && m.has_abswork) {
+                uint8_t be16[16];
+                for (int i = 0; i < 16; ++i) be16[i] = m.abswork[15 - i];
+                BN_bin2bn(be16, 16, aw_prev);
+            }
+        }
+        BIGNUM* aw_add = BN_CTX_get(ctx);
+        target_to_avg_attempts(target_from_compact(share_b), aw_add, ctx);
+        BN_add(aw_prev, aw_prev, aw_add);
+        {
+            uint8_t be16[16]{};
+            int n = BN_num_bytes(aw_prev);
+            if (n > 16) n = 16;
+            if (n > 0) BN_bn2bin(aw_prev, be16 + (16 - n));
+            for (int i = 0; i < 16; ++i) abswork[i] = be16[15 - i];
+        }
+        BN_CTX_end(ctx);
     }
 
     uint256_t far_h{};

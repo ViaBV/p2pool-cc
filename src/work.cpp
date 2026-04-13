@@ -264,7 +264,10 @@ std::vector<std::string> WorkBuilder::computeMerkleBranch(const uint256_t& coinb
 }
 
 std::optional<StratumJob> WorkBuilder::fetchJob() {
-    if (share_tracker_ && net_ &&
+    const char* simple_gbt = std::getenv("P2POOL_CC_SIMPLE_GBT");
+    const bool skip_p2pool_job =
+        simple_gbt && simple_gbt[0] == '1' && (simple_gbt[1] == '\0' || simple_gbt[1] == ' ');
+    if (!skip_p2pool_job && share_tracker_ && net_ &&
         (net_->name == "bitcoin" || net_->name == "litecoin" || net_->name == "digibyte" || net_->name == "bitcoincash")) {
         auto j = fetch_job_p2pool(rpc_, net_, config_, *share_tracker_, &last_rpc_gbt_ms_);
         if (j) return j;
