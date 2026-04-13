@@ -477,17 +477,18 @@ void WebUi::handleClient(int fd) {
     bool want_json = (pathname.find("/stats") != std::string::npos && pathname.find("/recent") == std::string::npos);
     bool want_share_json = (logical_path == "/share_json");
     bool want_qr = (logical_path == "/telegram-qr.png");
+    /* Use logical_path so /bch/static/classic/ works when P2POOL_HTTP_ROOT=/bch (prefix stripped above). */
     const bool want_classic_index =
-        pathname == "/classic" || pathname == "/classic/" ||
-        pathname == "/classic/index.html" ||
-        pathname == "/static/classic" || pathname == "/static/classic/" ||
-        pathname == "/static/classic/index.html";
+        logical_path == "/classic" || logical_path == "/classic/" ||
+        logical_path == "/classic/index.html" ||
+        logical_path == "/static/classic" || logical_path == "/static/classic/" ||
+        logical_path == "/static/classic/index.html";
     const bool want_classic_graphs =
-        pathname == "/classic/graphs.html" || pathname == "/static/classic/graphs.html";
+        logical_path == "/classic/graphs.html" || logical_path == "/static/classic/graphs.html";
     const bool want_classic_share =
-        pathname == "/classic/share.html" || pathname == "/static/classic/share.html";
+        logical_path == "/classic/share.html" || logical_path == "/static/classic/share.html";
     const bool want_classic_metrics =
-        pathname == "/classic/metrics.json" || pathname == "/static/classic/metrics.json";
+        logical_path == "/classic/metrics.json" || logical_path == "/static/classic/metrics.json";
     std::string body;
     std::string content_type;
     const bool is_ping_probe = (query_string.find("ping=") != std::string::npos);
