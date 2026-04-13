@@ -1,0 +1,13 @@
+# p2pool-cc Dash config
+# Copy to dash.conf and edit
+
+rpc_user=dashrpc
+rpc_password=your_rpc_password_here
+address=XrAGc59RY3eJEZuNzKnTbRiLW9dHNDvpLV
+
+# fallback_address: when miner address invalid, use this
+
+# optional:
+# rpc_host=127.0.0.1
+# stratum_port=9358  (stratum+web один порт)
+# p2p_port=9359

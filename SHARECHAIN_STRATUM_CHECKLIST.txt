@@ -1,0 +1,53 @@
+# Stratum → sharechain (аналог Python p2pool work.py + p2p.py) — чеклист для p2pool-cc
+
+Эталон логики: old/p2pool-master/.../work.py got_response (~386–485), stratum.py rpc_submit;
+рассылка: node.py broadcast_share → peer.sendShares → p2p.py send_shares (команда "shares").
+
+---
+[ ] 1. Цель шары и джоба
+    - Хранить на каждый mining.notify не только block template, но и share_target / share_info['bits']
+      (как ba из get_work в Python): previous_block, merkle_link, bits блока, отдельный target для шары.
+    - Stratum: mining.set_difficulty от difficulty(share_target), а не фиксированная 1.
+
+[ ] 2. Проверка submit (два порога)
+    - Собрать header из submit (как сейчас в stratum_server).
+    - pow_hash <= bits блока → полный блок: submitblock + как сейчас.
+    - pow_hash <= share_target → шара sharechain; иначе отклонить или pseudoshare (опционально).
+
+[ ] 3. Построение объекта шары / wire — заглушка build_share_wire_from_stratum_submit (nullopt); нужен gentx как в Python generate_transaction + job с тем же merkle.
+    - Реализовать обратную сторону к share_tracker/share_verify: из (header, worker pubkey,
+      ref к предыдущей шаре в цепочке, coinbase/donation) собрать тот же wire, что в Python
+      share.as_share() / p2pool_data.share_type (тип ≥ Share.VERSION сети).
+    - Учесть segwit/coinbase gentx по аналогии work.generate_transaction / data.py.
+
+[ ] 4. Трекер цепочки (не только map по хэшу) — частично: parent по previous_share_hash, best по abswork 128-bit LE, DOA по stale_info==254; без полного OkayTracker (verified, think, punish).
+    - Сейчас: by_hash_ + get_chain для sharereply.
+    - Нужно: высота, родитель previous_hash, verified, best_share, DOA/on_time — как OkayTracker
+      + связь с work (какой prev_share для нового блока bitcoind).
+
+[ ] 5. После валидной шары
+    - tracker.add(wire); обновить локальный best_share (аналог set_best_share).
+    - Вызвать рассылку пирам (см. п.6).
+
+[x] 6. P2P команда "shares" (не только sharereply) — входящий "shares" + broadcastShares (чанки ~900KB).
+    - Python шлёт send_shares со списком wrapped shares; C++ сейчас не парсит входящий "shares"
+      и не шлёт исходящий broadcast.
+    - Добавить: разбор message_shares, вызов tracker.add + та же валидация, что для sharereply.
+    - Добавить: broadcast_share — для каждого пира sendPacket("shares", list wire) с лимитом/фрагментацией
+      как fragment() в Python.
+
+[ ] 7. Транзакции в шаре (type ≥ 13)
+    - known_txs: не отсылать шару, пока не известны все new_transaction_hashes (Python assert).
+    - Либо упрощённый путь только для типов без доп. tx (если допустимо для вашей сети).
+
+[ ] 8. Версии сети
+    - BTC/LTC классика: Share.VERSION и поля из data.py; jtoomim (BCH/BTC 3301): сверить с
+      old/p2pool-jtoomim-master/.../p2pool/data.py при отличиях.
+
+[ ] 9. Интеграция в main.cpp
+    - Заменить/расширить submit_handler: при шаре — не только submitblock false, а п.2–5–6;
+      при блоке — submitblock + broadcast (как Python).
+
+[ ] 10. Тесты
+    - Два процесса: p2pool-cc ↔ Python p2pool или два p2pool-cc; майнер → шара видна у пира в трекере.
+    - Лог: "GOT SHARE" / счётчики recent_shares.

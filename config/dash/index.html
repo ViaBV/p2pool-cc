@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DASH · p2pool-cc</title>
+  <style>
+    :root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:'JetBrains Mono','Fira Code',monospace;background:var(--bg);color:var(--text);min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:2rem}
+    .container{max-width:680px;width:100%}
+    .nav-row{display:flex;align-items:stretch;gap:0.5rem;margin-bottom:1rem;flex-wrap:wrap}
+    .badge{display:inline-flex;align-items:center;gap:0.5rem;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:0.4rem 0.75rem;font-size:0.8rem;color:var(--muted)}
+    .nav-btn{display:inline-flex;align-items:center;padding:0.4rem 0.75rem;background:var(--card);border:1px solid var(--border);border-radius:6px;font-size:0.8rem;color:var(--muted);text-decoration:none;transition:border-color 0.2s,color 0.2s}
+    .nav-btn:hover{border-color:var(--accent);color:var(--accent)}
+    .nav-btn.active{color:var(--green);border-color:var(--green)}
+    h1{font-size:1.5rem;margin:0 0 0.25rem}
+    .sub{color:var(--muted);font-size:0.9rem;margin-bottom:1.5rem}
+    .block{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:1.25rem;margin-bottom:1rem}
+    .block h2{font-size:1rem;margin:0 0 0.75rem;color:var(--yellow)}
+    .block p{margin:0.5rem 0;font-size:0.9rem;color:var(--muted)}
+    a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+    .footer{color:var(--muted);font-size:0.8rem;margin-top:1.5rem}
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="nav-row">
+    <div class="badge"><span>◆</span> DASH · X11</div>
+    <a href="#" data-port="9334" class="nav-btn">BTC</a>
+    <a href="#" data-port="9327" class="nav-btn">LTC</a>
+    <a href="/" class="nav-btn active">DASH</a>
+    <a href="#" data-port="9338" class="nav-btn">BCH</a>
+    <a href="#" data-port="5027" data-path="/dgb-sha256" class="nav-btn">DGB (sha256)</a>
+    <a href="#" data-port="5025" data-path="/dgb-scrypt" class="nav-btn">DGB (scrypt)</a>
+    <a href="#" data-port="9363" class="nav-btn">XMR</a>
+  </div>
+  <h1>DASH (X11)</h1>
+  <p class="sub">DASH · веб/stratum <strong>7903</strong> (типовой порт p2pool-dash)</p>
+  <div class="block">
+    <h2>Статус</h2>
+    <p>To run DASH p2pool: <code>./p2pool-cc start dash</code>. Pool UI: <code>http://HOST:7903</code>. Requires dashd RPC on port 9998.</p>
+  </div>
+  <p class="footer">DASH p2pool · X11 algorithm supported</p>
+</div>
+<script>
+(function(){
+  var h = location.hostname || 'HOST';
+  document.querySelectorAll('.nav-btn[data-port]').forEach(function(a){
+    var port = a.getAttribute('data-port');
+    var path = a.getAttribute('data-path') || '/';
+    a.href = location.protocol + '//' + h + ':' + port + path;
+  });
+})();
+</script>
+</body>
+</html>

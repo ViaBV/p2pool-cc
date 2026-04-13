@@ -1,0 +1,17 @@
+[Unit]
+Description=p2pool-cc Litecoin (Stratum/Web 9327, P2P 9339)
+After=network-online.target
+Wants=network-online.target
+# After=litecoind.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/p2pool-cc
+Environment=P2POOL_DEBUG_SHARES=1
+Environment=P2POOL_MINING_LOG=/var/log/p2pool/mining-litecoin.log
+ExecStart=/opt/p2pool-cc/run-pool.sh litecoin
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

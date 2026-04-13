@@ -1,0 +1,11 @@
+# p2pool-cc Litecoin config
+# Copy to litecoin.conf and edit
+
+rpc_user=your_litecoin_rpc_user
+rpc_password=your_litecoin_rpc_password
+address=LUzYCDVUyM7HkjF8AHBCZSCuMwSJFvuRwy
+
+# optional:
+# rpc_host=127.0.0.1
+# stratum_port=9327  (stratum+web один порт)
+# p2p_port=9326

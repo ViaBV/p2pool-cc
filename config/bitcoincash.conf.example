@@ -1,0 +1,14 @@
+# p2pool-cc Bitcoin Cash config
+# Copy to bitcoincash.conf and edit
+# Requires: bchd, Bitcoin ABC, BCHN or similar BCH node with RPC
+
+rpc_user=your_rpc_user
+rpc_password=your_rpc_password_here
+address=YOUR_BCH_ADDRESS
+
+# fallback_address: when miner address invalid, use this
+
+# optional:
+# rpc_host=127.0.0.1
+# stratum_port=9348  (stratum+web один порт, Python p2pool)
+# p2p_port=9349      (Python p2pool P2P_PORT)

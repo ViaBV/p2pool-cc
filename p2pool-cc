@@ -1,0 +1,229 @@
+#!/bin/bash
+# p2pool-cc wrapper: start, stop, restart, show
+# Usage: ./p2pool-cc <command> <network>
+#   command: start | stop | restart | show
+#   network: btc | ltc | bitcoin | litecoin
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+BINARY="$ROOT/build/p2pool-cc"
+RUN_DIR="$ROOT/run"
+CONFIG_DIR="$ROOT/config"
+mkdir -p "$RUN_DIR"
+
+die() { echo "p2pool-cc: $*" >&2; exit 1; }
+
+resolve_net() {
+    case "$1" in btc|bitcoin) echo bitcoin ;; ltc|litecoin) echo litecoin ;; dash) echo dash ;; bch|bitcoincash) echo bitcoincash ;; dgb|digibyte) echo digibyte ;; vtc|vertcoin) echo vertcoin ;; xmr|monero) echo xmr ;; *) echo "$1" ;; esac
+}
+
+get_ports() {
+    case "$1" in
+        bitcoin) echo 9334 9434 9335 ;;
+        litecoin) echo 9327 9427 9326 ;;
+        dash) echo 9358 9464 9359 ;;
+        bitcoincash) echo 9344 9444 9345 ;;
+        digibyte) echo 9354 9454 9356 ;;
+        vertcoin) echo 9171 9171 9346 ;;
+        xmr) echo 3333 9363 37889 ;;  # stratum, web, p2p
+        *) die "unknown network: $1" ;;
+    esac
+}
+
+pid_file() { echo "$RUN_DIR/p2pool-$1.pid"; }
+
+# Ensure Monero (9363) and DASH (9464) info pages run so nav buttons work
+# When starting dash, skip DASH placeholder (real pool uses 9464)
+ensure_extra_pages() {
+    local starting_net="$1" pf
+    # Monero
+    pf="$RUN_DIR/monero-web.pid"
+    if [[ ! -f "$pf" ]] || ! kill -0 $(cat "$pf") 2>/dev/null; then
+        rm -f "$pf"
+        cd "$CONFIG_DIR/monero" 2>/dev/null && python3 -m http.server 9363 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 &
+        echo $! > "$pf"
+    fi
+    # DASH: real pool uses 9464 when running; placeholder only when dash pool not started
+    if [[ "$starting_net" = "dash" ]]; then
+        # Kill placeholder if running so p2pool-cc dash can bind 9464
+        pf="$RUN_DIR/dash-web.pid"
+        if [[ -f "$pf" ]]; then
+            pid=$(cat "$pf")
+            kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null
+            rm -f "$pf"
+        fi
+        # Also kill any python http.server 9464 (e.g. orphaned)
+        pkill -f "http.server 9464" 2>/dev/null || true
+        sleep 1
+    else
+        # DASH placeholder on 9464 (when dash pool not running)
+        pf_dash="$RUN_DIR/p2pool-dash.pid"
+        if [[ ! -f "$pf_dash" ]] || ! kill -0 $(cat "$pf_dash") 2>/dev/null; then
+            pf="$RUN_DIR/dash-web.pid"
+            if [[ ! -f "$pf" ]] || ! kill -0 $(cat "$pf") 2>/dev/null; then
+                rm -f "$pf"
+                cd "$CONFIG_DIR/dash" 2>/dev/null && python3 -m http.server 9464 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 &
+                echo $! > "$pf"
+            fi
+        fi
+    fi
+}
+log_file() { echo "$RUN_DIR/p2pool-$1.log"; }
+config_file() { echo "$CONFIG_DIR/$1.conf"; }
+
+# Read config file (key=value), output args for binary
+read_config_args() {
+    local net="$1" cfg line key val
+    cfg=$(config_file "$net")
+    [[ -f "$cfg" ]] || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        key=$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        val=$(echo "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr -d '\r')
+        [[ -z "$key" ]] && continue
+        case "$key" in
+            rpc_user)     printf ' --rpc-user %s' "$val" ;;
+            rpc_password) printf ' --rpc-password %s' "$val" ;;
+            rpc_host)     printf ' --rpc-host %s' "$val" ;;
+            address)      printf ' --address %s' "$val" ;;
+            fallback_address) printf ' --fallback-address %s' "$val" ;;
+            stratum_port) printf ' --stratum-port %s' "$val" ;;
+            web_port)     printf ' --web-port %s' "$val" ;;
+            p2p_port)     printf ' --p2p-port %s' "$val" ;;
+        esac
+    done < "$cfg"
+}
+
+cmd_start() {
+    local net="$1"
+    ensure_extra_pages  # XMR (9363), DASH (9464) placeholder
+    if [[ "$net" = "xmr" ]]; then
+        "$ROOT/scripts/start-monero.sh" && :
+        return $?
+    fi
+    local pf pid
+    pf=$(pid_file "$net")
+    if [[ -f "$pf" ]]; then
+        pid=$(cat "$pf")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "p2pool-cc [$net] already running (PID $pid)"
+            return 0
+        fi
+    fi
+    [[ -x "$BINARY" ]] || die "binary not found: $BINARY (run: cd $ROOT/build && cmake .. && make)"
+    local extra_args
+    extra_args=$(read_config_args "$net")
+    nohup "$BINARY" --net "$net" $extra_args >> "$(log_file "$net")" 2>&1 &
+    pid=$!
+    echo $pid > "$pf"
+    echo "p2pool-cc [$net] started (PID $pid, survives SSH disconnect)"
+}
+
+cmd_stop() {
+    local net="$1" pf pid
+    if [[ "$net" = "xmr" ]]; then
+        for f in "$RUN_DIR/p2pool-xmr.pid" "$RUN_DIR/monero-web.pid"; do
+            [[ -f "$f" ]] && pid=$(cat "$f") && kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null && echo "Stopped PID $pid" && rm -f "$f"
+        done
+        return 0
+    fi
+    pf=$(pid_file "$net")
+    if [[ ! -f "$pf" ]]; then
+        echo "p2pool-cc [$net]: no PID file (not running?)"
+        return 0
+    fi
+    pid=$(cat "$pf")
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null
+        echo "p2pool-cc [$net] stopped (was PID $pid)"
+    else
+        echo "p2pool-cc [$net] not running (stale PID $pid)"
+    fi
+    rm -f "$pf"
+}
+
+cmd_restart() {
+    cmd_stop "$1"
+    sleep 1
+    cmd_start "$1"
+}
+
+cmd_show() {
+    local net="$1" pf pid ports stratum web p2p
+    if [[ "$net" = "xmr" ]]; then
+        pf="$RUN_DIR/p2pool-xmr.pid"
+        if [[ -f "$pf" ]] && kill -0 $(cat "$pf") 2>/dev/null; then
+            echo "Monero p2pool: running (PID $(cat $pf))"
+            echo "  Stratum: 3333  Web info: http://HOST:9363"
+            return
+        fi
+        echo "Monero p2pool: not running"
+        return
+    fi
+    pf=$(pid_file "$net")
+    if [[ -f "$pf" ]]; then
+        pid=$(cat "$pf")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "p2pool-cc [$net]: running (PID $pid)"
+            read -r stratum web p2p <<< $(get_ports "$net")
+            if command -v curl >/dev/null 2>&1; then
+                curl -s "http://127.0.0.1:$web/stats" 2>/dev/null | python3 -c "
+import sys,json
+try:
+    d=json.load(sys.stdin)
+    print('  Block height:', d.get('block_height','?'))
+    print('  Stratum conn:', d.get('stratum_connections','?'))
+    print('  P2P peers:', d.get('p2p_peers','?'))
+    print('  Uptime:', int(d.get('uptime_sec',0)), 's')
+    print('  Web: http://HOST:' + str($web) + ' (replace HOST with your IP)')
+except: print('  Web UI: http://HOST:' + str($web))
+" 2>/dev/null || echo "  Web UI: http://HOST:$web  Stratum: $stratum  P2P: $p2p"
+        else
+            read -r stratum web p2p <<< $(get_ports "$net")
+            echo "  Stratum: $stratum  Web: $web  P2P: $p2p"
+        fi
+        return
+    fi
+    fi
+    echo "p2pool-cc [$net]: not running"
+    [[ -f "$pf" ]] && rm -f "$pf"   # remove stale PID file
+}
+
+print_usage() {
+    echo "Usage: $0 <command> <network>"
+    echo "  command: start | stop | restart | show"
+    echo "  network: btc | ltc | dash | bch | dgb | vtc (or bitcoin | litecoin | dash | bitcoincash | digibyte | vertcoin)"
+    echo ""
+    echo "Examples:"
+    echo "  $0 start btc      # start Bitcoin pool (background, survives SSH disconnect)"
+    echo "  $0 start ltc      # start Litecoin pool"
+    echo "  $0 start bch      # start Bitcoin Cash pool"
+    echo "  $0 start dash     # start Dash pool"
+    echo "  $0 start dgb      # start DigiByte pool"
+    echo "  $0 start vtc      # start Vertcoin pool"
+    echo "  $0 start xmr      # start Monero p2pool (requires monerod + SChernykh p2pool)"
+    echo ""
+    echo "  $ROOT/scripts/status.sh   # show sync status & ETA"
+    echo "  $0 show btc       # show status and stats"
+    echo "  $0 restart ltc    # restart Litecoin pool"
+    echo "  $0 stop btc       # stop Bitcoin pool"
+    echo ""
+    echo "Prereq: litecoind/bitcoind RPC running. Build: cd $ROOT/build && cmake .. && make"
+}
+
+# Main
+cmd="${1:-}"
+net_raw="${2:-}"
+[[ -z "$cmd" || -z "$net_raw" ]] && { print_usage; exit 1; }
+net=$(resolve_net "$net_raw")
+[[ "$net" != "bitcoin" && "$net" != "litecoin" && "$net" != "dash" && "$net" != "bitcoincash" && "$net" != "digibyte" && "$net" != "vertcoin" && "$net" != "xmr" ]] && die "unknown network: $net_raw (use btc, ltc, dash, bch, dgb, vtc or xmr)"
+
+case "$cmd" in
+    start)  cmd_start "$net" ;;
+    stop)   cmd_stop "$net" ;;
+    restart) cmd_restart "$net" ;;
+    show)   cmd_show "$net" ;;
+    *) print_usage; exit 1 ;;
+esac

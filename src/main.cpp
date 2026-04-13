@@ -1,0 +1,658 @@
+#include "p2pool/rpc_client.hpp"
+#include "p2pool/stratum_server.hpp"
+#include "p2pool/share_verify.hpp"
+#include "p2pool/work.hpp"
+#include "p2pool/web_ui.hpp"
+#include "p2pool/p2p_server.hpp"
+#include "p2pool/share_tracker.hpp"
+#include "p2pool/network_config.hpp"
+#include "p2pool/compat_diag.hpp"
+#include "p2pool/recent_data.hpp"
+#include "p2pool/metrics_history.hpp"
+#include "p2pool/share_stratum.hpp"
+#include "p2pool/p2pool_share.hpp"
+#include "p2pool/crypto.hpp"
+#include "p2pool/types.hpp"
+#include "p2pool/socket_win.h"
+#ifndef _WIN32
+#include <sys/select.h>
+#endif
+#include <iostream>
+#include <exception>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <iomanip>
+#include <cctype>
+#include <unordered_map>
+
+using namespace p2pool;
+
+static void printUsage(const char* prog) {
+    std::cerr << "Usage: " << prog << " --net <bitcoin|litecoin|bitcoincash|digibyte|dash|vertcoin|dash_testnet> [options]\n";
+    std::cerr << "  --net bitcoin|litecoin|bitcoincash|digibyte|dash|vertcoin|dash_testnet  Select network (required)\n";
+    std::cerr << "  --address ADDR          Payout address (network formats: BTC 1/3/bc1q, BCH cashaddr, LTC L/M/ltc1q, etc.)\n";
+    std::cerr << "  --fallback-address ADDR When address invalid, use this (e.g. p2pool.ru)\n";
+    std::cerr << "  --rpc-host HOST         RPC host (default: 127.0.0.1)\n";
+    std::cerr << "  --rpc-user USER         RPC user (from bitcoind/litecoind)\n";
+    std::cerr << "  --rpc-password PASS     RPC password\n";
+    std::cerr << "  --stratum-port PORT     Stratum port\n";
+    std::cerr << "  --web-port PORT         Web UI port\n";
+    std::cerr << "  --p2p-port PORT         P2P port\n";
+    std::cerr << "  --stratum-difficulty N  Stratum share difficulty (mining.set_difficulty), default 1\n";
+    std::cerr << "  --stratum-min-diff N    Minimum vardiff for a session (overrides P2POOL_VARDIFF_MIN)\n";
+    std::cerr << "  --vardiff-min N         Alias of --stratum-min-diff\n";
+    std::cerr << "  --vardiff-max N         Maximum vardiff for a session (overrides P2POOL_VARDIFF_MAX)\n";
+    std::cerr << "  --vardiff-force-start-diff N  Force minimum session start difficulty (overrides P2POOL_VARDIFF_FORCE_START_DIFF)\n";
+    std::cerr << "  Env: P2POOL_STRATUM_MSG=1  Verbose Stratum (connect, authorize, submit, difficulty, P2Pool wire)\n";
+    std::cerr << "  Env: P2POOL_P2P_MSG=1 | P2POOL_P2P_SHARE_DETAIL=1  P2P frame hex / [P2P IN|OUT] shares wire diagnostics\n";
+    std::cerr << "  Env: P2POOL_P2P_PEER_DIAG=1  Per-peer [P2P] connect / handshake / share send lines\n";
+    std::cerr << "  Env: P2POOL_VALIDATE_PYTHON=1  [VALIDATE] blocks for peers detected as Python p2pool\n";
+    std::cerr << "  Env: P2POOL_WIRE_COMPARE=1  Compare last local broadcast share vs inbound Python wire (hex diff)\n";
+}
+
+int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "WSAStartup failed" << std::endl;
+        return 1;
+    }
+    atexit([]() { WSACleanup(); });
+#endif
+    const NetConfig* net = nullptr;
+    std::string payout_address;
+    std::string fallback_address;
+    std::string rpc_host;
+    std::string rpc_user;
+    std::string rpc_password;
+    uint16_t stratum_port = 0;
+    uint16_t web_port = 0;
+    uint16_t p2p_port = 0;
+    double stratum_share_difficulty = 1.0;
+    double stratum_min_diff = -1.0;
+    double vardiff_max_diff = -1.0;
+    double vardiff_force_start_diff = -1.0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--net") == 0 && i + 1 < argc) {
+            net = getNetConfig(argv[++i]);
+            if (!net) {
+                std::cerr << "Unknown network. Use bitcoin, litecoin, bitcoincash (bch), digibyte (dgb), dash, vertcoin (vtc), dash_testnet.\n";
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--address") == 0 && i + 1 < argc) {
+            payout_address = argv[++i];
+        } else if (strcmp(argv[i], "--fallback-address") == 0 && i + 1 < argc) {
+            fallback_address = argv[++i];
+        } else if (strcmp(argv[i], "--rpc-host") == 0 && i + 1 < argc) {
+            rpc_host = argv[++i];
+        } else if (strcmp(argv[i], "--rpc-user") == 0 && i + 1 < argc) {
+            rpc_user = argv[++i];
+        } else if (strcmp(argv[i], "--rpc-password") == 0 && i + 1 < argc) {
+            rpc_password = argv[++i];
+        } else if (strcmp(argv[i], "--stratum-port") == 0 && i + 1 < argc) {
+            stratum_port = static_cast<uint16_t>(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
+            web_port = static_cast<uint16_t>(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--p2p-port") == 0 && i + 1 < argc) {
+            p2p_port = static_cast<uint16_t>(atoi(argv[++i]));
+        } else if (strcmp(argv[i], "--stratum-difficulty") == 0 && i + 1 < argc) {
+            stratum_share_difficulty = std::atof(argv[++i]);
+            if (stratum_share_difficulty <= 0) stratum_share_difficulty = 1.0;
+        } else if (strcmp(argv[i], "--stratum-min-diff") == 0 && i + 1 < argc) {
+            stratum_min_diff = std::atof(argv[++i]);
+        } else if (strcmp(argv[i], "--vardiff-min") == 0 && i + 1 < argc) {
+            stratum_min_diff = std::atof(argv[++i]);
+        } else if (strcmp(argv[i], "--vardiff-max") == 0 && i + 1 < argc) {
+            vardiff_max_diff = std::atof(argv[++i]);
+        } else if (strcmp(argv[i], "--vardiff-force-start-diff") == 0 && i + 1 < argc) {
+            vardiff_force_start_diff = std::atof(argv[++i]);
+        }
+    }
+
+    if (!net) {
+        printUsage(argv[0]);
+        return 1;
+    }
+
+    if (stratum_port == 0) stratum_port = net->stratum_port;
+    // Один порт для stratum и web (как в эталонном Python p2pool)
+    if (web_port == 0) web_port = stratum_port;
+    if (p2p_port == 0) p2p_port = net->p2p_port;
+    if (stratum_min_diff > 0.0) {
+        const std::string v = std::to_string(stratum_min_diff);
+#ifdef _WIN32
+        _putenv_s("P2POOL_VARDIFF_MIN", v.c_str());
+#else
+        setenv("P2POOL_VARDIFF_MIN", v.c_str(), 1);
+#endif
+    }
+    if (vardiff_max_diff > 0.0) {
+        const std::string v = std::to_string(vardiff_max_diff);
+#ifdef _WIN32
+        _putenv_s("P2POOL_VARDIFF_MAX", v.c_str());
+#else
+        setenv("P2POOL_VARDIFF_MAX", v.c_str(), 1);
+#endif
+    }
+    if (vardiff_force_start_diff > 0.0) {
+        const std::string v = std::to_string(vardiff_force_start_diff);
+#ifdef _WIN32
+        _putenv_s("P2POOL_VARDIFF_FORCE_START_DIFF", v.c_str());
+#else
+        setenv("P2POOL_VARDIFF_FORCE_START_DIFF", v.c_str(), 1);
+#endif
+    }
+    if (net->name == "bitcoincash" || net->name == "bch") {
+        if (p2p_port == net->stratum_port) {
+            std::cerr << "[BOOTSTRAP] WARNING: P2P listen port " << p2p_port
+                      << " equals Stratum/web (" << net->stratum_port << ") — это неверно для BCH. "
+                         "P2pool P2P sharenet слушает :9349. Запустите без --p2p-port или с --p2p-port "
+                      << net->p2p_port << '\n';
+        }
+    }
+
+    print_network_startup_banner(*net, p2p_port, stratum_port);
+
+    RpcConfig rpc_config;
+    rpc_config.host = rpc_host.empty() ? "127.0.0.1" : rpc_host;
+    rpc_config.port = net->rpc_port;
+    rpc_config.user = rpc_user.empty() ? ((net->name == "bitcoin" || net->name == "bitcoincash") ? "bitcoinrpc" : (net->name == "digibyte") ? "GvyJTGFVCFFFFT7YGDdsadwaf" : "dsa11231da") : rpc_user;
+    rpc_config.password = rpc_password.empty() ? ((net->name == "bitcoin" || net->name == "bitcoincash") ? "CHANGEME" : (net->name == "digibyte") ? "GTIYuoUYGHOGH087324ASSfdssd" : "12331ew12da") : rpc_password;
+
+    WorkConfig work_config;
+    work_config.payout_address = payout_address;
+    work_config.fallback_address = fallback_address;
+    work_config.payout_pubkey_hash_hex = "";
+
+    RpcClient rpc(rpc_config);
+    WorkBuilder work_builder(rpc, net, work_config);
+
+    RecentData recent_data;
+    MetricsHistory metrics_history;
+
+    ShareTracker share_tracker(net->identifier.data(), net->p2pool_segwit_activation_version);
+    work_builder.setShareTracker(&share_tracker);
+    P2pServer p2p(net, &share_tracker, p2p_port);
+    std::mutex share_wire_cache_mutex;
+    std::unordered_map<std::string, std::vector<uint8_t>> share_wire_cache;
+    p2p.setOnShareAdded([&recent_data](const std::string& hash) { recent_data.addShare(hash); });
+    p2p.setOnShareObserved([&](const std::string& hash, const std::vector<uint8_t>& wire) {
+        std::lock_guard<std::mutex> lock(share_wire_cache_mutex);
+        share_wire_cache[hash] = wire;
+        if (share_wire_cache.size() > 6000) {
+            // Lightweight cap: erase arbitrary oldest bucket entry when map grows too much.
+            share_wire_cache.erase(share_wire_cache.begin());
+        }
+    });
+    p2p.setOnBlockFound([&recent_data](const std::string& hash_hex) { recent_data.addBlock(0, hash_hex); });
+    p2p.startOutbound(net->bootstrap_peers);
+
+    StratumServer stratum(stratum_port, [&rpc, &work_builder, &recent_data, net, &share_tracker, &p2p](const BlockHeader& header,
+                                                                                                       const std::string& worker,
+                                                                                                       const StratumJob& job,
+                                                                                                       const std::string& extranonce1_bin,
+                                                                                                       const std::string& extranonce2,
+                                                                                                       const std::string& block_hex,
+                                                                                                       double session_share_difficulty) {
+        const char* stratum_msg_env = std::getenv("P2POOL_STRATUM_MSG");
+        const bool stratum_msg =
+            stratum_msg_env && stratum_msg_env[0] == '1' && (stratum_msg_env[1] == '\0' || stratum_msg_env[1] == ' ');
+        bool meets_block = false;
+        double actual_diff = 0.0;
+        std::string pow_hash_hex;
+        if (!work_builder.validateSubmit(header, job.nbits, job.pow_algo_override, session_share_difficulty, &meets_block, nullptr,
+                                         &pow_hash_hex, &actual_diff)) {
+            std::cout << "[DIAG] Share rejected: user=" << worker << ", reason=\"target not met\" (share_diff=<hash "
+                      << pow_hash_hex << ">, required_diff=" << session_share_difficulty << ")" << std::endl;
+            std::cout << "[DIAG] Share rejected: actual_diff=" << actual_diff
+                      << ", required_diff=" << session_share_difficulty << std::endl;
+            if (stratum_msg)
+                std::cerr << "[STRATUM] Submit handler: validateSubmit=false worker=\"" << worker << "\" job_id=" << job.job_id
+                          << std::endl;
+            return false;
+        }
+        std::cout << "[DIAG] Share ACCEPTED: actual_diff=" << actual_diff
+                  << " >= required_diff=" << session_share_difficulty << std::endl;
+        if (block_hex.empty()) {
+            if (stratum_msg)
+                std::cerr << "[STRATUM] Submit handler: empty block_hex worker=\"" << worker << "\"" << std::endl;
+            return false;
+        }
+        if (stratum_msg) {
+            if (meets_block)
+                std::cerr << "[STRATUM] Share meets **block** network target (possible block find) worker=\"" << worker
+                          << "\"" << std::endl;
+            else
+                std::cerr << "[STRATUM] Share meets Stratum session difficulty only (not a full block); "
+                             "building P2Pool share wire if job has p2pool context… worker=\""
+                          << worker << "\" job_has_p2pool_context=" << (job.p2pool.has_value() ? "yes" : "no") << std::endl;
+        }
+        if (meets_block) {
+            bool ok = rpc.submitBlock(block_hex);
+            if (ok) {
+                std::cout << "Block submitted! worker=" << worker << std::endl;
+                int height = static_cast<int>(strtol(job.job_id.c_str(), nullptr, 16));
+                PowAlgo disp = job.pow_algo_override ? *job.pow_algo_override : net->pow_algo;
+                std::string hash_hex;
+                if (disp == PowAlgo::SCRYPT || disp == PowAlgo::X11) {
+                    uint8_t buf[80];
+                    serialize_block_header_80(header, buf);
+                    hash_hex = uint256_to_hex(pow_hash(disp, buf));
+                } else {
+                    hash_hex = uint256_to_hex(block_hash_from_header(header));
+                }
+                recent_data.addBlock(height, hash_hex);
+            }
+        }
+        if (auto wire = build_share_wire_from_stratum_submit(net, share_tracker, work_builder, header, job, worker, extranonce1_bin,
+                                                             extranonce2, meets_block)) {
+            std::cout << "[DIAG] STRATUM path: built share wire, size=" << wire->size() << " bytes" << std::endl;
+            const bool added = share_tracker.add(*wire);
+            std::cout << "[DIAG] STRATUM path: tracker->add returned " << (added ? "true" : "false") << std::endl;
+            auto hh = share_header_hash_from_wire(wire->data(), wire->size(), net->identifier.data(),
+                                                   net->p2pool_segwit_activation_version);
+            if (hh.size() == 32) {
+                std::string sh_hex;
+                for (int j = 31; j >= 0; --j) {
+                    char b[4];
+                    std::snprintf(b, sizeof(b), "%02x", hh[static_cast<size_t>(j)]);
+                    sh_hex += b;
+                }
+                recent_data.addShare(sh_hex);
+                recent_data.addMySubmittedShare(sh_hex);
+                if (stratum_msg)
+                    std::cerr << "[STRATUM] P2Pool share wire built; tracker_->add + broadcast. share_hash=" << sh_hex
+                              << std::endl;
+            } else if (stratum_msg) {
+                std::cerr << "[STRATUM] P2Pool share wire stored but canonical header hash unavailable (fallback key); "
+                             "still broadcasting wire to peers.\n";
+            }
+            const uint32_t peers_total = p2p.peerCount();
+            const uint32_t peers_in = p2p.peerCountIn();
+            const uint32_t peers_out = p2p.peerCountOut();
+            std::cout << "[DIAG] About to broadcast share, peers_count=" << peers_total
+                      << " (in=" << peers_in << ", out=" << peers_out << ")" << std::endl;
+            if (peers_total == 0) {
+                std::cout << "[DIAG] No peers to broadcast to!" << std::endl;
+            }
+            p2p.broadcastShares({*wire});
+        } else if (stratum_msg) {
+            std::cerr << "[STRATUM] No P2Pool share wire built (job.p2pool unset or build failed) — Stratum still accepts "
+                         "share for hashrate; no tracker_->add / P2P broadcast for this path. worker=\""
+                      << worker << "\"" << std::endl;
+            std::cout << "[DIAG] STRATUM path: share wire build failed; broadcast skipped" << std::endl;
+        }
+        return true;  // шара принята; submitBlock только для полного блока
+    }, stratum_share_difficulty);
+
+    std::cout << "Stratum starting difficulty: " << stratum_share_difficulty
+              << " (vardiff on; mining.set_difficulty per session)\n";
+
+    std::atomic<int> block_height{0};
+    std::string job_id_cached = "connecting";
+    std::mutex job_mutex;
+
+    const auto start_time = std::chrono::steady_clock::now();
+    WebUi web(stratum_port);  // один порт для stratum и web
+    // Статус IBD не дергаем из HTTP-потока (RPC до 180s) — иначе браузер «висит» на :7903 и т.п.
+    std::atomic<bool> daemon_synced_cache{false};
+    std::atomic<double> chain_network_hashrate_hs_cache{-1.0};
+    std::mutex daemon_hint_mutex;
+    std::string daemon_hint_cache = "Нода: опрос синхронизации…";
+    auto refresh_daemon_ui = [&]() {
+        if (auto ibd = rpc.getInitialBlockDownload()) {
+            bool synced = !*ibd;
+            daemon_synced_cache.store(synced);
+            std::lock_guard<std::mutex> lock(daemon_hint_mutex);
+            daemon_hint_cache = synced ? "Нода синхронизирована"
+                                       : "Нода качает блокчейн (IBD) — шаблон блока может задерживаться";
+        } else {
+            daemon_synced_cache.store(false);
+            std::lock_guard<std::mutex> lock(daemon_hint_mutex);
+            daemon_hint_cache = "RPC недоступен или ошибка getblockchaininfo";
+        }
+        if (auto nhp = rpc.getNetworkHashPs(120))
+            chain_network_hashrate_hs_cache.store(*nhp);
+    };
+    std::thread daemon_refresh_thread([&]() {
+        while (true) {
+            refresh_daemon_ui();
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+        }
+    });
+    daemon_refresh_thread.detach();
+
+    web.setMetricsHistory(&metrics_history);
+    web.setStats([&]() {
+        WebUiStats s;
+        recent_data.get(s);
+        s.network_name = net->name;
+        s.pow_algo = (net->name == "digibyte") ? "sha256+scrypt"
+                  : (net->pow_algo == PowAlgo::SHA256D) ? "sha256"
+                  : (net->pow_algo == PowAlgo::X11) ? "x11"
+                  : (net->pow_algo == PowAlgo::VERTHASH) ? "verthash"
+                  : "scrypt";
+        s.stratum_port = stratum_port;
+        s.protocol_version = net->protocol_version;
+        s.block_height = block_height.load();
+        { std::lock_guard<std::mutex> lock(job_mutex); s.job_id = job_id_cached; }
+        s.stratum_connections = stratum.connectionCount();
+        s.stratum_authorized_sessions = stratum.authorizedSessionCount();
+        uint32_t auth = s.stratum_authorized_sessions;
+        uint32_t tot = s.stratum_connections;
+        s.stratum_pending_sessions = (tot > auth) ? (tot - auth) : 0;
+        s.stratum_workers = stratum.getWorkers();
+        s.stratum_share_difficulty = stratum_share_difficulty;
+        s.vardiff_enabled = stratum.vardiffEnabled();
+        s.vardiff_target_sec = stratum.vardiffTargetIntervalSec();
+        s.stratum_extranonce2_bytes = stratum.extranonce2SubscribeBytes();
+        s.pool_hashrate_hs_est = stratum.getPoolHashrateEstimateHs();
+        s.chain_network_hashrate_hs = chain_network_hashrate_hs_cache.load();
+        s.coinbase_value_sats = stratum.getLastCoinbaseValueSats();
+        s.pool_payout_address = work_config.payout_address;
+        if (s.pool_payout_address.empty()) s.pool_payout_address = work_config.fallback_address;
+        s.current_payouts = get_current_payouts_coins(share_tracker, share_tracker.best_share_hash(),
+                                                     stratum.getLastTemplateBitsCompact(), s.coinbase_value_sats, net);
+        {
+            const auto gpool = estimate_sharechain_global_pool(share_tracker, share_tracker.best_share_hash(), net);
+            s.sharechain_global_pool_hashrate_hs = gpool.pool_hashrate_hs;
+            s.sharechain_global_doa_hashrate_hs = gpool.doa_hashrate_hs;
+            s.sharechain_global_doa_frac = gpool.doa_frac_of_pool;
+        }
+        s.miner_rows = stratum.getWorkerUiRows();
+        s.sharechain_miner_rows = estimate_sharechain_miner_hashrates(share_tracker, share_tracker.best_share_hash(), net);
+        s.stratum_accepted_shares_total = stratum.getStratumAcceptedSharesTotal();
+        s.stratum_rejected_shares_total = stratum.getStratumRejectedSharesTotal();
+        s.p2p_peers = p2p.peerCount();
+        s.p2p_peers_in = p2p.peerCountIn();
+        s.p2p_peers_out = p2p.peerCountOut();
+        s.uptime_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+        s.daemon_synced = daemon_synced_cache.load();
+        {
+            std::lock_guard<std::mutex> lock(daemon_hint_mutex);
+            s.daemon_sync_hint = daemon_hint_cache;
+        }
+        return s;
+    });
+    web.setShareJson([&share_tracker, &recent_data, &share_wire_cache_mutex, &share_wire_cache, net](const std::string& hash_hex) -> std::string {
+        auto append_explorer_json = [&](std::ostringstream& os, const std::vector<uint8_t>& wire) {
+            ShareWireExplorerInfo ex;
+            bool full = share_wire_fill_explorer_info(wire.data(), wire.size(), net->identifier.data(), ex,
+                                                      net->p2pool_segwit_activation_version);
+            bool partial = false;
+            if (!full) {
+                partial = share_wire_extract_min_header_info(wire.data(), wire.size(), ex);
+                if (!partial) return;
+            }
+            std::ostringstream dbuf;
+            dbuf << std::setprecision(16) << ex.network_difficulty;
+            os << ",\"header_version\":" << ex.version
+               << ",\"header_prev_block_hex\":\"" << ex.prev_block_hex << "\""
+               << ",\"merkle_root_hex\":\"" << ex.merkle_root_hex << "\""
+               << ",\"header_bits_compact\":" << ex.bits_compact
+               << ",\"header_nonce\":" << ex.header_nonce
+               << ",\"network_difficulty\":" << dbuf.str()
+               << ",\"explorer_parse_mode\":\"" << (full ? "full" : "min_header_fallback") << "\"";
+        };
+        auto is_hex64 = [](const std::string& s) {
+            if (s.size() != 64) return false;
+            for (char c : s) if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+            return true;
+        };
+        if (!is_hex64(hash_hex)) return "{\"found\":false,\"error\":\"invalid_hash\"}";
+        uint256_t h = uint256_from_hex(hash_hex);
+        StoredShare sh;
+        std::string resolved_by = "share_hash";
+        if (!share_tracker.get(h, sh)) {
+            // Fallback: URL may contain block hash (as in classic Python share page links).
+            for (const auto& kv : share_tracker.snapshot()) {
+                const auto& wire = kv.second;
+                auto hb = share_header_80_and_bits_from_wire(wire.data(), wire.size(), net->identifier.data(),
+                                                             net->p2pool_segwit_activation_version);
+                if (!hb || hb->first.size() != 80) continue;
+                uint256_t bh = pow_hash(net->pow_algo, hb->first.data());
+                if (bh == h) {
+                    sh = wire;
+                    resolved_by = "block_hash";
+                    break;
+                }
+            }
+            if (sh.empty()) {
+                std::vector<uint8_t> raw_wire;
+                {
+                    std::lock_guard<std::mutex> lock(share_wire_cache_mutex);
+                    auto it = share_wire_cache.find(hash_hex);
+                    if (it != share_wire_cache.end()) raw_wire = it->second;
+                }
+                if (!raw_wire.empty()) {
+                    uint32_t ts2 = 0;
+                    (void)share_wire_extract_min_header_timestamp(raw_wire.data(), raw_wire.size(), &ts2);
+                    uint32_t max_bits2 = 0;
+                    bool have_max_bits2 = share_wire_extract_max_bits_compact(
+                        raw_wire.data(), raw_wire.size(), &max_bits2, net->p2pool_segwit_activation_version);
+                    std::ostringstream o2;
+                    o2 << "{\"found\":true,\"hash\":\"" << hash_hex
+                       << "\",\"resolved_by\":\"observed_wire\""
+                       << ",\"wire_size\":" << raw_wire.size()
+                       << ",\"timestamp\":" << ts2
+                       << ",\"max_bits_compact\":" << (have_max_bits2 ? std::to_string(max_bits2) : "null");
+                    append_explorer_json(o2, raw_wire);
+                    o2 << "}";
+                    return o2.str();
+                }
+                if (recent_data.hasShare(hash_hex)) {
+                    return "{\"found\":true,\"hash\":\"" + hash_hex +
+                           "\",\"resolved_by\":\"recent_share_index\",\"wire_size\":null,\"timestamp\":0,\"max_bits_compact\":null}";
+                }
+                return "{\"found\":false,\"hash\":\"" + hash_hex + "\"}";
+            }
+        }
+
+        ShareChainMeta meta{};
+        bool have_meta = share_tracker.get_meta(h, meta);
+        uint32_t ts = 0;
+        (void)share_wire_extract_min_header_timestamp(sh.data(), sh.size(), &ts);
+        uint32_t max_bits = 0;
+        bool have_max_bits =
+            share_wire_extract_max_bits_compact(sh.data(), sh.size(), &max_bits, net->p2pool_segwit_activation_version);
+
+        std::ostringstream o;
+        o << "{\"found\":true"
+          << ",\"hash\":\"" << hash_hex << "\""
+          << ",\"wire_size\":" << sh.size()
+          << ",\"resolved_by\":\"" << resolved_by << "\""
+          << ",\"timestamp\":" << ts
+          << ",\"max_bits_compact\":" << (have_max_bits ? std::to_string(max_bits) : "null");
+        if (have_meta) {
+            std::ostringstream abs_hex;
+            abs_hex << std::hex;
+            for (int i = 15; i >= 0; --i) {
+                abs_hex.width(2);
+                abs_hex.fill('0');
+                abs_hex << static_cast<int>(meta.abswork[i]);
+            }
+            o << ",\"previous_share_hash\":\"" << uint256_to_hex(meta.previous_share_hash) << "\""
+              << ",\"stale_info\":" << static_cast<int>(meta.stale_info)
+              << ",\"abswork_hex\":\"" << abs_hex.str() << "\"";
+        }
+        append_explorer_json(o, sh);
+        o << "}";
+        return o.str();
+    });
+    web.setWebExplorerJson([&share_tracker, &recent_data](const std::string& logical_path) -> std::string {
+        if (logical_path == "/web/best_share_hash") return share_tracker_web_best_share_hash_json(share_tracker);
+        if (logical_path == "/web/heads") return share_tracker_web_heads_json(share_tracker);
+        if (logical_path == "/web/verified_heads") return share_tracker_web_verified_heads_json(share_tracker);
+        if (logical_path == "/web/tails") return share_tracker_web_tails_json(share_tracker);
+        if (logical_path == "/web/verified_tails") return share_tracker_web_verified_tails_json(share_tracker);
+        if (logical_path == "/web/my_share_hashes50") return recent_data.mySubmittedSharesJson(50);
+        if (logical_path == "/web/my_share_hashes") return recent_data.mySubmittedSharesJson(500);
+        return {};
+    });
+    web.setPeerAddressesJson([&p2p]() { return p2p.peerAddressesSpaceSeparated(); });
+    web.setDebugSharechainJson([&share_tracker, net]() { return build_debug_sharechain_json(share_tracker, *net); });
+    web.setDebugConfigJson([net, p2p_port, stratum_port]() { return build_debug_config_json(*net, p2p_port, stratum_port); });
+
+    // Combined stratum+web listener on one port (like Python p2pool)
+    std::atomic<bool> stop_combined{false};
+    auto combined_listener = [&]() {
+        int combined_fd = -1;
+#ifdef _WIN32
+        combined_fd = socket(AF_INET, SOCK_STREAM, 0);
+#else
+        combined_fd = socket(AF_INET, SOCK_STREAM, 0);
+#endif
+        if (combined_fd < 0) { std::cerr << "Combined listener: socket failed" << std::endl; return; }
+        int opt = 1;
+        P2POOL_SETSOCKOPT(combined_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(stratum_port);
+        if (bind(combined_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            std::cerr << "Combined listener: bind failed on port " << stratum_port << std::endl;
+            p2pool_close_socket(combined_fd);
+            return;
+        }
+        listen(combined_fd, 128);
+        std::cout << "Stratum+Web on http://0.0.0.0:" << stratum_port << " (one port, like Python p2pool)" << std::endl;
+        while (!stop_combined.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(combined_fd, &rfds);
+            struct timeval tv {1, 0};
+            if (select(combined_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0 || !FD_ISSET(combined_fd, &rfds))
+                continue;
+            int client = accept(combined_fd, nullptr, nullptr);
+            if (client < 0) continue;
+            char peek[8];
+            int n = recv(client, peek, sizeof(peek), MSG_PEEK);
+            if (n <= 0) {
+                p2pool_close_socket(client);
+                continue;
+            }
+            bool is_http = (n >= 4 && peek[0] == 'G' && peek[1] == 'E' && peek[2] == 'T' && peek[3] == ' ')
+                || (n >= 5 && peek[0] == 'P' && peek[1] == 'O' && peek[2] == 'S' && peek[3] == 'T' && peek[4] == ' ')
+                || (n >= 5 && peek[0] == 'H' && peek[1] == 'E' && peek[2] == 'A' && peek[3] == 'D' && peek[4] == ' ')
+                || (n >= 8 && peek[0] == 'O' && peek[1] == 'P' && peek[2] == 'T' && peek[3] == 'I' && peek[4] == 'O' && peek[5] == 'N' && peek[6] == 'S' && peek[7] == ' ');
+            int fd = client;
+            if (is_http)
+                std::thread([&web, fd]() {
+                    try {
+                        web.handleOneConnection(fd);
+                    } catch (const std::exception& e) {
+                        std::cerr << "Web handler error: " << e.what() << std::endl;
+                    } catch (...) {
+                        std::cerr << "Web handler: unknown exception" << std::endl;
+                    }
+                    p2pool_close_socket(fd);
+                }).detach();
+            else
+                std::thread([&stratum, fd]() {
+                    try {
+                        stratum.handleOneConnection(fd);
+                    } catch (const std::exception& e) {
+                        std::cerr << "Stratum handler error: " << e.what() << std::endl;
+                    } catch (...) {
+                        std::cerr << "Stratum handler: unknown exception" << std::endl;
+                    }
+                    p2pool_close_socket(fd);
+                }).detach();
+        }
+        if (combined_fd >= 0) p2pool_close_socket(combined_fd);
+    };
+    std::thread combined_thread(combined_listener);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    std::cout << "Network: " << net->name << " | Testing RPC connection..." << std::endl;
+    std::optional<int> block_count;
+    while (true) {
+        block_count = rpc.getBlockCount();
+        if (block_count) break;
+        std::cerr << "RPC not ready (" << net->name << "d loading/syncing?), retrying in 10s..." << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }
+    std::cout << "Connected! Block count: " << *block_count << std::endl;
+    { std::lock_guard<std::mutex> lock(job_mutex); job_id_cached = "waiting"; }
+
+    // Start P2P listener early so we accept inbound and can exchange with bootstrap peers while waiting for job
+    std::thread p2p_thread([&p2p]() { p2p.run(); });
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    std::optional<StratumJob> job_opt;
+    double last_job_fetch_ms = -1.0;
+    {
+        const auto t_job0 = std::chrono::steady_clock::now();
+        job_opt = work_builder.fetchJob();
+        const auto t_job1 = std::chrono::steady_clock::now();
+        if (job_opt)
+            last_job_fetch_ms = std::chrono::duration<double, std::milli>(t_job1 - t_job0).count();
+        if (!job_opt) {
+            std::cerr << "No block template yet (wait for " << net->name << "d to finish syncing). Web UI is up, retrying every 10s..." << std::endl;
+            while (!job_opt) {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                const auto t0w = std::chrono::steady_clock::now();
+                job_opt = work_builder.fetchJob();
+                const auto t1w = std::chrono::steady_clock::now();
+                if (job_opt)
+                    last_job_fetch_ms = std::chrono::duration<double, std::milli>(t1w - t0w).count();
+                if (!job_opt) std::cerr << "Still waiting for block template..." << std::endl;
+            }
+        }
+    }
+    std::cout << "Got job: height=" << job_opt->job_id << " coinb1=" << job_opt->coinb1.substr(0, 16) << "..." << std::endl;
+
+    stratum.setJob(*job_opt);
+    block_height = static_cast<int>(strtol(job_opt->job_id.c_str(), nullptr, 16));
+    { std::lock_guard<std::mutex> lock(job_mutex); job_id_cached = job_opt->job_id; }
+
+    {
+        MetricsHistory::Sample s0;
+        s0.unix_time = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        s0.gbt_ms = last_job_fetch_ms;
+        s0.rpc_gbt_ms = work_builder.lastRpcGetBlockTemplateMs();
+        s0.rss_mb = currentRssMb();
+        s0.p2p_total = p2p.peerCount();
+        s0.stratum_authorized = stratum.authorizedSessionCount();
+        metrics_history.record(s0);
+    }
+
+    std::cout << "p2pool [" << net->name << "] running. Stratum+Web " << stratum_port << " P2P " << p2p_port << std::endl;
+
+    std::atomic<bool> stop{false};
+    std::thread poll_thread([&]() {
+        while (!stop) {
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+            const auto t0 = std::chrono::steady_clock::now();
+            auto j = work_builder.fetchJob();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double gbt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            MetricsHistory::Sample sample;
+            sample.unix_time = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            sample.gbt_ms = j ? gbt_ms : -1.0;
+            sample.rpc_gbt_ms = work_builder.lastRpcGetBlockTemplateMs();
+            sample.rss_mb = currentRssMb();
+            sample.p2p_total = p2p.peerCount();
+            sample.stratum_authorized = stratum.authorizedSessionCount();
+            metrics_history.record(sample);
+            if (j) {
+                stratum.setJob(*j);
+                { std::lock_guard<std::mutex> lock(job_mutex); job_id_cached = j->job_id; }
+                block_height = static_cast<int>(strtol(j->job_id.c_str(), nullptr, 16));
+            }
+        }
+    });
+    poll_thread.detach();
+
+    // Держим процесс живым: ждём поток приёма соединений (он работает пока не stop_combined)
+    combined_thread.join();
+    return 0;
+}

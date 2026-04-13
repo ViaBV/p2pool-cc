@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2Pool · Graphs (p2pool-cc)</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+body { font-family: system-ui, sans-serif; background: #fff; color: #111; margin: 1rem 1.5rem 2rem; }
+h1 { font-size: 1.15rem; font-weight: 600; margin: 0 0 0.5rem; }
+.sub { color: #555; font-size: 0.85rem; margin-bottom: 1.25rem; }
+.chart-wrap { max-width: 920px; margin-bottom: 2rem; }
+canvas { max-height: 260px; }
+a { color: #06c; }
+.legend { font-size: 0.8rem; color: #c00; margin-top: 0.35rem; }
+</style>
+</head>
+<body>
+<h1>P2Pool &gt; Graphs</h1>
+<p class="sub"><a href="./">← Classic index</a> · <a href="../..">Статус p2pool-cc</a> · Период: <strong id="periodLabel">Day</strong> ·
+<a href="?Hour">Hour</a> · <a href="?Day">Day</a> · <a href="?Week">Week</a></p>
+<p id="metricsBanner" style="display:none;font-size:0.85rem;padding:0.5rem 0.75rem;background:#fff8e6;border:1px solid #e6c200;border-radius:6px;max-width:920px;margin-bottom:1rem"></p>
+
+<div class="chart-wrap">
+<h2 style="font-size:1rem;margin:0 0 0.5rem">RPC getblocktemplate (coin daemon)</h2>
+<p style="font-size:0.8rem;color:#666;margin:0 0 0.35rem">Только HTTP-вызов к full node — ближе всего к «Getwork Latency» в Python p2pool.</p>
+<canvas id="rpc"></canvas>
+<div class="legend" id="rpcLegend"></div>
+</div>
+<div class="chart-wrap">
+<h2 style="font-size:1rem;margin:0 0 0.5rem">Full fetchJob (RPC + coinbase + merkle)</h2>
+<p style="font-size:0.8rem;color:#666;margin:0 0 0.35rem">Весь цикл сборки задания в p2pool-cc.</p>
+<canvas id="job"></canvas>
+<div class="legend" id="jobLegend"></div>
+</div>
+<div class="chart-wrap">
+<h2 style="font-size:1rem;margin:0 0 0.5rem">Memory usage (process RSS)</h2>
+<canvas id="mem"></canvas>
+<div class="legend" id="memLegend"></div>
+</div>
+
+<div class="chart-wrap">
+<h2 style="font-size:1rem;margin:0 0 0.5rem">Pool hashrate (this node)</h2>
+<p style="font-size:0.8rem;color:#666;margin:0 0 0.35rem">Значение <code>pool_hashrate_hs_est</code> из <code>/stats</code> — майнеры на <strong>этом</strong> узле. Точки накапливаются, пока открыта страница.</p>
+<canvas id="hrPool"></canvas>
+<div class="legend" id="hrPoolLegend"></div>
+</div>
+<div class="chart-wrap">
+<h2 style="font-size:1rem;margin:0 0 0.5rem">Blockchain network hashrate (RPC)</h2>
+<p style="font-size:0.8rem;color:#666;margin:0 0 0.35rem"><code>chain_network_hashrate_hs</code> из <code>/stats</code> (внутри пула — <code>getnetworkhashps</code> к full node). Это хешрейт <strong>всей сети блокчейна</strong>, не только P2Pool. Если линия пустая — RPC не поддерживает метод.</p>
+<canvas id="hrChain"></canvas>
+<div class="legend" id="hrChainLegend"></div>
+</div>
+
+<script>
+function poolUrlPath(path) {
+  const p = window.location.pathname || '';
+  const i = p.indexOf('/static/classic');
+  if (i >= 0) return p.slice(0, i) + path;
+  const j = p.indexOf('/classic/');
+  if (j >= 0) return p.slice(0, j) + path;
+  return path;
+}
+
+function windowSec() {
+  const q = location.search || '?Day';
+  if (q.indexOf('Hour') >= 0) return 3600;
+  if (q.indexOf('Week') >= 0) return 604800;
+  return 86400;
+}
+function periodName() {
+  const w = windowSec();
+  if (w === 3600) return 'Hour';
+  if (w === 604800) return 'Week';
+  return 'Day';
+}
+document.getElementById('periodLabel').textContent = periodName();
+
+const chartOpts = {
+  responsive: true,
+  maintainAspectRatio: true,
+  scales: {
+    x: { ticks: { maxRotation: 45, minRotation: 0 } },
+    y: { beginAtZero: true }
+  },
+  plugins: { legend: { display: false } },
+  elements: { line: { spanGaps: true } }
+};
+
+let rpcChart, jobChart, memChart, hrPoolChart, hrChainChart;
+
+/** История хешрейта с этой вкладки (время → H/s). */
+const hrHistory = { t: [], pool: [], chain: [] };
+const HR_MAX_POINTS = 360;
+const HR_POLL_MS = 30000;
+
+function trimHrHistory() {
+  while (hrHistory.t.length > HR_MAX_POINTS) {
+    hrHistory.t.shift();
+    hrHistory.pool.shift();
+    hrHistory.chain.shift();
+  }
+}
+
+function hrLabels() {
+  return hrHistory.t.map(function (unix) {
+    return new Date(unix * 1000).toLocaleString(undefined, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  });
+}
+
+async function pollHashrateCharts() {
+  try {
+    const r = await fetch(poolUrlPath('/stats'), { cache: 'no-store' });
+    const j = await r.json();
+    const now = Math.floor(Date.now() / 1000);
+    const ph = (j.pool_hashrate_hs_est != null && isFinite(j.pool_hashrate_hs_est)) ? j.pool_hashrate_hs_est : null;
+    const ch = (j.chain_network_hashrate_hs != null && isFinite(j.chain_network_hashrate_hs) && j.chain_network_hashrate_hs > 0)
+      ? j.chain_network_hashrate_hs : null;
+    hrHistory.t.push(now);
+    hrHistory.pool.push(ph);
+    hrHistory.chain.push(ch);
+    trimHrHistory();
+    const labels = hrLabels();
+    const poolM = hrHistory.pool.filter(function (v) { return v != null && v > 0; });
+    const chainM = hrHistory.chain.filter(function (v) { return v != null && v > 0; });
+    var poolAvg = poolM.length ? poolM.reduce(function (a, b) { return a + b; }, 0) / poolM.length : 0;
+    var chainAvg = chainM.length ? chainM.reduce(function (a, b) { return a + b; }, 0) / chainM.length : 0;
+    document.getElementById('hrPoolLegend').textContent =
+      'Samples: ' + hrHistory.t.length + (poolAvg > 0 ? ' · mean ' + (poolAvg / 1e9).toFixed(4) + ' GH/s' : '');
+    document.getElementById('hrChainLegend').textContent =
+      chainM.length ? ('Samples with RPC: ' + chainM.length + ' · mean ' + (chainAvg / 1e9).toFixed(4) + ' GH/s') : 'No chain data yet (RPC may not support getnetworkhashps).';
+
+    const yPool = hrHistory.pool.map(function (v) { return (v != null && v > 0) ? v / 1e9 : null; });
+    const yChain = hrHistory.chain.map(function (v) { return (v != null && v > 0) ? v / 1e9 : null; });
+
+    if (!hrPoolChart) {
+      hrPoolChart = new Chart(document.getElementById('hrPool'), {
+        type: 'line',
+        data: { labels: labels, datasets: [{ label: 'GH/s', data: yPool, borderColor: '#060', backgroundColor: 'rgba(0,96,0,0.08)', borderWidth: 1.5, pointRadius: 0, tension: 0.15, spanGaps: false }] },
+        options: chartOpts
+      });
+      hrChainChart = new Chart(document.getElementById('hrChain'), {
+        type: 'line',
+        data: { labels: labels, datasets: [{ label: 'GH/s', data: yChain, borderColor: '#06c', backgroundColor: 'rgba(0,102,204,0.08)', borderWidth: 1.5, pointRadius: 0, tension: 0.15, spanGaps: false }] },
+        options: chartOpts
+      });
+    } else {
+      hrPoolChart.data.labels = labels;
+      hrPoolChart.data.datasets[0].data = yPool;
+      hrPoolChart.update();
+      hrChainChart.data.labels = labels;
+      hrChainChart.data.datasets[0].data = yChain;
+      hrChainChart.update();
+    }
+  } catch (e) {
+    document.getElementById('hrPoolLegend').textContent = 'Failed to poll stats';
+  }
+}
+
+function meanOf(arr) {
+  const ok = arr.filter(function(v) { return v != null && typeof v === 'number' && v >= 0; });
+  return ok.length ? ok.reduce(function(a,b){ return a+b; }, 0) / ok.length : 0;
+}
+
+async function load() {
+  const banner = document.getElementById('metricsBanner');
+  const w = windowSec();
+  const qs = location.search && location.search.length > 1 ? location.search.substring(1) : 'Day';
+  const metricsUrl = poolUrlPath('/static/classic/metrics.json') + '?' + qs + '&window=' + w;
+  let samples = [];
+  try {
+    const ac = new AbortController();
+    const to = setTimeout(function () { ac.abort(); }, 25000);
+    const r = await fetch(metricsUrl, { cache: 'no-store', signal: ac.signal });
+    clearTimeout(to);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    samples = j.samples || [];
+    if (samples.length === 0) {
+      banner.style.display = 'block';
+      banner.style.background = '#fff8e6';
+      banner.style.borderColor = '#e6c200';
+      banner.textContent = 'В выбранном окне нет точек metrics.json (пул только что запущен или окно «Day» ещё пустое). После старта первая точка пишется сразу, далее каждые ~15 с. Обновите страницу через минуту.';
+    } else {
+      banner.style.display = 'none';
+      banner.textContent = '';
+      banner.style.background = '#fff8e6';
+      banner.style.borderColor = '#e6c200';
+    }
+  } catch (e) {
+    banner.style.display = 'block';
+    banner.style.background = '#ffe8e8';
+    banner.style.borderColor = '#c00';
+    banner.textContent = 'Не удалось загрузить ' + metricsUrl + ' — ' + (e && e.message ? e.message : e) + '. Частая причина: порт Stratum/Web перегружен; подождите или откройте graphs с localhost.';
+    document.getElementById('rpcLegend').textContent = 'Metrics: ошибка загрузки';
+    document.getElementById('jobLegend').textContent = '';
+    document.getElementById('memLegend').textContent = '';
+    return;
+  }
+  const labels = samples.map(function(s) {
+    return new Date(s.t * 1000).toLocaleString(undefined, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  });
+  const rpc = samples.map(function(s) {
+    if (typeof s.rpc_gbt_ms !== 'number' || s.rpc_gbt_ms < 0) return null;
+    return s.rpc_gbt_ms;
+  });
+  const job = samples.map(function(s) { return (typeof s.gbt_ms === 'number' && s.gbt_ms >= 0) ? s.gbt_ms : null; });
+  const mem = samples.map(function(s) { return (typeof s.rss_mb === 'number' && s.rss_mb > 0) ? s.rss_mb : null; });
+
+  const rpcM = meanOf(rpc);
+  const jobM = meanOf(job);
+  const memArr = mem.filter(function(v) { return v != null; });
+  const memM = memArr.length ? memArr.reduce(function(a,b){ return a+b; }, 0) / memArr.length : 0;
+  const last = samples.length ? samples[samples.length - 1] : null;
+  const p2pHint = last && last.p2p != null ? ' · last P2P peers: ' + last.p2p : '';
+  document.getElementById('rpcLegend').textContent = 'Getwork RPC mean: ' + rpcM.toFixed(2) + ' ms (' + samples.length + ' samples)' + p2pHint;
+  document.getElementById('jobLegend').textContent = 'Full fetchJob mean: ' + jobM.toFixed(2) + ' ms (' + samples.length + ' samples)';
+  document.getElementById('memLegend').textContent = 'Memory mean: ' + memM.toFixed(2) + ' MiB (' + memArr.length + ' samples with data)';
+
+  if (!rpcChart) {
+    rpcChart = new Chart(document.getElementById('rpc'), {
+      type: 'line',
+      data: { labels: labels, datasets: [{ label: 'ms', data: rpc, borderColor: '#c00', backgroundColor: 'rgba(200,0,0,0.06)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 }] },
+      options: chartOpts
+    });
+    jobChart = new Chart(document.getElementById('job'), {
+      type: 'line',
+      data: { labels: labels, datasets: [{ label: 'ms', data: job, borderColor: '#c00', backgroundColor: 'rgba(200,0,0,0.06)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 }] },
+      options: chartOpts
+    });
+    memChart = new Chart(document.getElementById('mem'), {
+      type: 'line',
+      data: { labels: labels, datasets: [{ label: 'MiB', data: mem, borderColor: '#c00', backgroundColor: 'rgba(200,0,0,0.06)', borderWidth: 1.5, pointRadius: 0, tension: 0.1 }] },
+      options: chartOpts
+    });
+  } else {
+    rpcChart.data.labels = labels;
+    rpcChart.data.datasets[0].data = rpc;
+    rpcChart.update();
+    jobChart.data.labels = labels;
+    jobChart.data.datasets[0].data = job;
+    jobChart.update();
+    memChart.data.labels = labels;
+    memChart.data.datasets[0].data = mem;
+    memChart.update();
+  }
+}
+load();
+setInterval(load, 30000);
+pollHashrateCharts();
+setInterval(pollHashrateCharts, HR_POLL_MS);
+</script>
+</body>
+</html>

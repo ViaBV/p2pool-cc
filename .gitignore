@@ -1,0 +1,26 @@
+# Build / cache
+/build/
+**/CMakeFiles/
+**/*.o
+**/*.a
+cmake-build-*/
+.cache/
+
+# Large / local artifacts
+/dist/*.tar.gz
+/dist/*/
+/install/*.tar.gz
+/diag_files.tar.gz
+*.log
+*.pid
+__pycache__/
+*.pyc
+
+# Secrets — только *.example в репозитории
+/config/*.conf
+
+# FetchContent / deps inside build
+/build/_deps/
+
+# Editor
+.cursor/

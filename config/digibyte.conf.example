@@ -1,0 +1,12 @@
+# p2pool-cc DigiByte config
+# Copy to digibyte.conf and edit
+# Requires: digibyted with RPC on 14023
+
+rpc_user=your_rpc_user
+rpc_password=your_rpc_password_here
+address=YOUR_DGB_ADDRESS
+
+# optional:
+# rpc_host=127.0.0.1
+# stratum_port=9354  (stratum+web один порт)
+# p2p_port=9356

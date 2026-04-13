@@ -1,0 +1,113 @@
+================================================================================
+p2pool-cc — что откуда запускается (хост с пулами)
+================================================================================
+
+Корень кода пулов (один бинарник на все сети):
+  /root/p2pool/p2pool-cc/
+    build/p2pool-cc          — исполняемый файл
+    run-pool.sh <сеть>       — ручной запуск одного пула
+    config/*.conf            — RPC, адрес выплат, порты, vardiff
+    systemd/*.example        — примеры юнитов (копии лежат в /etc/systemd/system/)
+
+Данные full node (НЕ переносятся — огромные каталоги блокчейна):
+  /root/.bitcoin             — Bitcoin Core (p2pool-bitcoind.service)
+  /root/.litecoin            — Litecoin
+  /root/.bitcoincash         — Bitcoin Cash
+  /root/.dash                — Dash
+  /root/.digibyte            — DigiByte
+  Конфиги нод: /root/p2pool/bitcoind/bitcoin.conf и аналоги (см. unit-файлы)
+
+Переносить «в одну папку» имеет смысл только сценарии управления; datadir блокчейнов
+оставляйте на диске как есть. Единая точка — этот репозиторий + systemd.
+
+--------------------------------------------------------------------------------
+Быстрый запуск через systemd (после reboot или падения)
+--------------------------------------------------------------------------------
+
+  sudo systemctl daemon-reload
+
+  # Сначала демоны блокчейнов, затем p2pool-cc (у юнитов уже есть After=):
+
+  sudo systemctl start p2pool-bitcoind.service
+  sudo systemctl start p2pool-cc-btc.service
+
+  sudo systemctl start p2pool-litecoind.service
+  sudo systemctl start p2pool-cc-ltc.service
+
+  sudo systemctl start p2pool-bitcoincash.service
+  sudo systemctl start p2pool-cc-bch.service
+
+  sudo systemctl start p2pool-dash.service
+  sudo systemctl start p2pool-cc-dash.service
+
+  sudo systemctl start p2pool-digibyted.service
+  sudo systemctl start p2pool-cc-dgb.service
+
+  sudo systemctl start p2pool-server-panel.service
+
+Остановка пула (узел можно оставить):
+
+  sudo systemctl stop p2pool-cc-btc.service
+
+Перезапуск всех p2pool-cc после сборки:
+
+  cd /root/p2pool/p2pool-cc && ./scripts/rebuild_and_restart_all_pools.sh
+
+--------------------------------------------------------------------------------
+Ручной запуск ОДНОГО пула (без systemd), из каталога p2pool-cc
+--------------------------------------------------------------------------------
+
+  cd /root/p2pool/p2pool-cc
+  export P2POOL_PUBLIC_IP=<ваш_внешний_IP_этого_сервера>   # если нужно для P2P
+
+  ./run-pool.sh bitcoin
+  ./run-pool.sh litecoin
+  ./run-pool.sh bitcoincash
+  ./run-pool.sh dash
+  ./run-pool.sh digibyte
+
+--------------------------------------------------------------------------------
+Логирование шар (разбор инцидентов)
+--------------------------------------------------------------------------------
+
+Задайте в unit-файле [Service] Environment=... или перед exec.
+
+На этом сервере уже включено (p2pool-cc-*):
+
+  /var/log/p2pool/mining-bitcoin.log
+  /var/log/p2pool/mining-litecoin.log
+  /var/log/p2pool/mining-bitcoincash.log
+  /var/log/p2pool/mining-dash.log
+  /var/log/p2pool/mining-digibyte.log
+
+Файлы появляются после первых accept/reject. Объём: ориентир ~80–150 байт на шару;
+при высокой активности имеет смысл logrotate (позже).
+
+Формат строк (UTC):
+  accept worker=<user> diff=<session_diff> fd=<socket>
+  reject worker=<user> job=<id> reason=<код>
+
+Причины reject: no_extranonce1, unknown_job, bad_extranonce2_len, bad_nonce_or_ntime,
+  pow_or_validate_failed
+
+--------------------------------------------------------------------------------
+Оценка хешрейта в UI (защита от завышения PH/s)
+--------------------------------------------------------------------------------
+
+Используется EMA интервала между принятыми шарами. Если интервал получается
+слишком малым, оценка давала бы «фантомные» сотни PH/s.
+
+  P2POOL_EMA_MIN_INTERVAL_SEC   — жёсткий пол (сек), напр. 0.4
+  P2POOL_MIN_ACCEPTED_SHARE_INTERVAL_MS — пол для сырых dt (мс)
+
+По умолчанию включён пол max(0.25 с, 0.08 × vardiff_target).
+
+--------------------------------------------------------------------------------
+Extranonce2 = 8 байт (майнеры с расширенным extranonce)
+--------------------------------------------------------------------------------
+
+Текущий бинарный формат p2pool share (uint64 last_txout_nonce) рассчитан на
+extranonce1(4)+extranonce2(4) в coinbase. Объявлять mining.subscribe с extranonce2=8
+без доработки wire нельзя — пул выдаст предупреждение и останется режим 4 байта.
+
+================================================================================

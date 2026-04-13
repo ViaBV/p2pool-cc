@@ -1,0 +1,16 @@
+[Unit]
+Description=p2pool-cc Bitcoin (Stratum/Web 9334, P2P 9335)
+After=network-online.target
+Wants=network-online.target
+# After=bitcoind.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/p2pool-cc
+Environment=P2POOL_MINING_LOG=/var/log/p2pool/mining-bitcoin.log
+ExecStart=/opt/p2pool-cc/run-pool.sh bitcoin
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

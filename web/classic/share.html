@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2Pool share</title>
+<style>
+  body { font-family: Verdana, Arial, sans-serif; background: #fff; color: #000; margin: 12px 16px 32px; font-size: 14px; line-height: 1.35; }
+  .hash { font-family: ui-monospace, monospace; word-break: break-all; }
+  .section { margin-top: 1rem; }
+</style>
+</head>
+<body>
+<h1>P2Pool share</h1>
+<p><a href="./">← back to classic</a></p>
+<p><strong>Share hash:</strong> <span id="hash" class="hash">—</span></p>
+<p id="msg">Loading...</p>
+<h2 class="section">Local / chain metadata</h2>
+<p><strong>Found:</strong> <span id="found">—</span></p>
+<p><strong>Resolved by:</strong> <span id="resolved">—</span></p>
+<p><strong>Timestamp (min_header):</strong> <span id="ts">—</span></p>
+<p><strong>Previous share:</strong> <span id="prev" class="hash">—</span></p>
+<p><strong>Stale info:</strong> <span id="stale">—</span></p>
+<p><strong>Absolute work:</strong> <span id="abs" class="hash">—</span></p>
+<p><strong>Wire size:</strong> <span id="wire">—</span></p>
+<p><strong>Parse mode:</strong> <span id="parseMode">—</span></p>
+<h2 class="section">Block header (min_header)</h2>
+<p><strong>Version:</strong> <span id="hdrVer">—</span></p>
+<p><strong>Previous block (hex):</strong> <span id="hdrPrev" class="hash">—</span></p>
+<p><strong>Merkle root (hex):</strong> <span id="hdrMerkle" class="hash">—</span></p>
+<p><strong>nBits (compact):</strong> <span id="hdrBits">—</span></p>
+<p><strong>Network difficulty (from nBits, Bitcoin-style):</strong> <span id="hdrDiff">—</span></p>
+<p><strong>Nonce (32-bit header):</strong> <span id="hdrNonce">—</span></p>
+<h2 class="section">Share chain target</h2>
+<p><strong>Max bits compact (floating share target):</strong> <span id="maxbits">—</span></p>
+<p class="muted" style="color:#555;font-size:12px;max-width:720px">Stratum «difficulty» — отдельная величина (vardiff). Здесь — цель sharechain P2Pool (max_bits) и поля заголовка блока в шаре.</p>
+<script>
+  function poolUrlPath(path) {
+    const p = window.location.pathname || '';
+    const i = p.indexOf('/static/classic');
+    if (i >= 0) return p.slice(0, i) + path;
+    const j = p.indexOf('/classic/');
+    if (j >= 0) return p.slice(0, j) + path;
+    return path;
+  }
+  const h = (location.hash || '').replace(/^#/, '');
+  document.getElementById('hash').textContent = h || '—';
+  function isPlaceholderShareHash(hex) {
+    return typeof hex === 'string' && /^0{64}$/i.test(hex);
+  }
+  function fmtTs(ts) {
+    if (!ts || ts <= 0) return '—';
+    return new Date(ts * 1000).toString() + ' (unix ' + ts + ')';
+  }
+  function fmtDiff(v) {
+    if (v == null || !isFinite(v) || v <= 0) return '—';
+    if (v >= 1e9) return v.toExponential(6);
+    if (v >= 1) return v.toFixed(8).replace(/\.?0+$/, '');
+    return v.toPrecision(10);
+  }
+  async function load() {
+    if (!h) { document.getElementById('msg').textContent = 'No share hash in URL fragment.'; return; }
+    if (isPlaceholderShareHash(h)) {
+      document.getElementById('msg').textContent =
+        'Это не хеш шара — в трекере узла ещё нет best share (раньше сюда вела ссылка с нулём). Откройте шару из списка heads/tails или подождите P2P sharechain.';
+      return;
+    }
+    try {
+      const r = await fetch(poolUrlPath('/share_json') + '?hash=' + encodeURIComponent(h), { cache: 'no-store' });
+      const j = await r.json();
+      document.getElementById('found').textContent = j.found ? 'true' : 'false';
+      if (!j.found) {
+        document.getElementById('msg').textContent = j.error ? ('Error: ' + j.error) : 'Share not found on this node yet.';
+        return;
+      }
+      document.getElementById('resolved').textContent = j.resolved_by || '—';
+      document.getElementById('ts').textContent = fmtTs(j.timestamp);
+      document.getElementById('prev').textContent = j.previous_share_hash || '—';
+      document.getElementById('stale').textContent = (j.stale_info != null) ? j.stale_info : '—';
+      document.getElementById('abs').textContent = j.abswork_hex || '—';
+      document.getElementById('wire').textContent = (j.wire_size != null) ? j.wire_size : '—';
+      document.getElementById('parseMode').textContent = j.explorer_parse_mode || '—';
+      document.getElementById('maxbits').textContent = (j.max_bits_compact != null) ? String(j.max_bits_compact) : '—';
+
+      document.getElementById('hdrVer').textContent = (j.header_version != null) ? String(j.header_version) : '—';
+      document.getElementById('hdrPrev').textContent = j.header_prev_block_hex || '—';
+      document.getElementById('hdrMerkle').textContent = j.merkle_root_hex || '—';
+      document.getElementById('hdrBits').textContent = (j.header_bits_compact != null) ? ('0x' + Number(j.header_bits_compact).toString(16)) : '—';
+      document.getElementById('hdrDiff').textContent = fmtDiff(j.network_difficulty);
+      document.getElementById('hdrNonce').textContent = (j.header_nonce != null) ? String(j.header_nonce) : '—';
+
+      document.getElementById('msg').textContent = '';
+    } catch (e) {
+      document.getElementById('msg').textContent = 'Failed to load share data.';
+    }
+  }
+  load();
+</script>
+</body>
+</html>

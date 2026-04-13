@@ -1,0 +1,9 @@
+# Скопируйте в dash_testnet.conf и заполните.
+# dashd: запуск с -testnet, RPC 19998 (по умолчанию для testnet3)
+rpc_user=dashrpc
+rpc_password=ЗАМЕНИТЕ
+# Обязательно: testnet P2PKH y... из dash-cli -testnet getnewaddress
+address=
+
+# Для минитестов без внешнего IP:
+# public_ip=

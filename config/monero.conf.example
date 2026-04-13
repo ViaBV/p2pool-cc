@@ -1,0 +1,16 @@
+# Monero P2Pool config (SChernykh p2pool)
+# Copy to monero.conf and edit
+#
+# Requires: monerod (synced), p2pool (https://github.com/SChernykh/p2pool)
+# Build: git clone --recursive https://github.com/SChernykh/p2pool && cd p2pool && mkdir build && cd build && cmake .. && make
+
+# Your Monero primary wallet address (starts with 4)
+# Create a NEW wallet for mining - addresses are public on P2Pool
+wallet=YOUR_XMR_WALLET_ADDRESS
+
+# monerod host (default 127.0.0.1)
+# monerod must run with: --zmq-pub tcp://127.0.0.1:18083
+host=127.0.0.1
+
+# Use --mini for smaller miners (lower difficulty, more frequent payouts)
+# mini=1

@@ -1,0 +1,855 @@
+#include "p2pool/share_tracker.hpp"
+#include "p2pool/crypto.hpp"
+#include "p2pool/sha256_midstate.hpp"
+#include "p2pool/types.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <set>
+#include <string>
+
+namespace p2pool {
+
+
+struct ReadCursor {
+    const uint8_t* p;
+    const uint8_t* end;
+    bool ok() const { return p <= end; }
+    size_t left() const { return end >= p ? (size_t)(end - p) : 0; }
+    bool read(uint8_t* buf, size_t n) {
+        if (left() < n) return false;
+        memcpy(buf, p, n);
+        p += n;
+        return true;
+    }
+};
+
+static bool readVarint(ReadCursor& r, uint64_t& out) {
+    if (r.left() < 1) return false;
+    uint8_t b = *r.p++;
+    if (b < 0xfd) { out = b; return true; }
+    if (b == 0xfd) { if (r.left() < 2) return false; uint16_t v; memcpy(&v, r.p, 2); r.p += 2; out = v; return true; }
+    if (b == 0xfe) { if (r.left() < 4) return false; uint32_t v; memcpy(&v, r.p, 4); r.p += 4; out = v; return true; }
+    if (r.left() < 8) return false;
+    memcpy(&out, r.p, 8);
+    r.p += 8;
+    return true;
+}
+
+static bool readVarstr(ReadCursor& r, const uint8_t*& start, size_t& len) {
+    uint64_t n;
+    if (!readVarint(r, n) || n > r.left()) return false;
+    start = r.p;
+    len = (size_t)n;
+    r.p += len;
+    return true;
+}
+
+static uint256_t checkMerkleLink(uint256_t tip, const std::vector<uint256_t>& branch, size_t index) {
+    for (size_t i = 0; i < branch.size(); ++i) {
+        uint8_t combined[64];
+        if ((index >> i) & 1) {
+            memcpy(combined, branch[i].data(), 32);
+            memcpy(combined + 32, tip.data(), 32);
+        } else {
+            memcpy(combined, tip.data(), 32);
+            memcpy(combined + 32, branch[i].data(), 32);
+        }
+        tip = sha256d(combined, 64);
+    }
+    return tip;
+}
+
+static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwit_activation_version,
+                               uint32_t& version, uint256_t& prev_block, uint32_t& timestamp, uint32_t& bits, uint32_t& nonce,
+                               const uint8_t*& share_info_start, size_t& share_info_len,
+                               std::vector<uint256_t>& ref_merkle_branch, uint64_t& last_txout_nonce,
+                               uint8_t* hash_link_state, uint64_t& hash_link_length,
+                               std::vector<uint256_t>& merkle_branch, bool& use_segwit_merkle,
+                               std::vector<uint256_t>& segwit_merkle_branch,
+                               ShareChainMeta* out_meta) {
+    const bool share_info_segwit =
+        segwit_activation_version > 0 && static_cast<uint32_t>(share_type) >= segwit_activation_version;
+    uint64_t u;
+    if (!readVarint(r, u)) return false;
+    version = (uint32_t)u;
+    if (r.left() < 32) return false;
+    memcpy(prev_block.data(), r.p, 32);
+    r.p += 32;
+    if (r.left() < 4 + 4 + 4) return false;
+    memcpy(&timestamp, r.p, 4);
+    memcpy(&bits, r.p + 4, 4);
+    memcpy(&nonce, r.p + 8, 4);
+    r.p += 12;
+    share_info_start = r.p;
+    if (r.left() < 32) return false;
+    if (out_meta) memcpy(out_meta->previous_share_hash.data(), r.p, 32);
+    r.p += 32;
+    if (!readVarint(r, u)) return false;
+    size_t coinbase_len = (size_t)u;
+    if (r.left() < coinbase_len) return false;
+    r.p += coinbase_len;
+    // Legacy share_data layout: nonce(4)+pubkey_hash(20)+subsidy(8)+donation(2)+stale(1)+desired_version(varint)
+    // Newer layout (v34+): nonce(32)+address(varstr)+subsidy(8)+donation(2)+stale(1)+desired_version(varint)
+    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
+    if (r.left() < share_nonce_bytes) return false;
+    r.p += share_nonce_bytes;
+    if (share_type >= 34) {
+        const uint8_t* addr_ptr = nullptr;
+        size_t addr_len = 0;
+        if (!readVarstr(r, addr_ptr, addr_len)) return false;
+        (void)addr_ptr;
+        (void)addr_len;
+        if (r.left() < 8 + 2 + 1) return false;
+        if (out_meta) out_meta->stale_info = r.p[8 + 2];
+        r.p += 8 + 2 + 1; /* subsidy, donation, stale_info */
+    } else {
+        if (r.left() < 20 + 8 + 2 + 1) return false;
+        if (out_meta) out_meta->stale_info = r.p[20 + 8 + 2];
+        r.p += 20 + 8 + 2 + 1; /* pubkey_hash, subsidy, donation, stale_info */
+    }
+    if (!readVarint(r, u)) return false; /* desired_version */
+    if (share_info_segwit) {
+        if (!readVarint(r, u)) return false;
+        if (u > (r.left() / 32)) return false;
+        for (uint64_t i = 0; i < u; ++i) {
+            if (r.left() < 32) return false;
+            uint256_t h;
+            memcpy(h.data(), r.p, 32);
+            segwit_merkle_branch.push_back(h);
+            r.p += 32;
+        }
+        if (r.left() < 32) return false;
+        r.p += 32;
+        use_segwit_merkle = true;
+    } else {
+        use_segwit_merkle = false;
+    }
+    if (!readVarint(r, u)) return false;
+    if (u > (r.left() / 32)) return false;
+    r.p += static_cast<size_t>(u) * 32;
+    if (!readVarint(r, u)) return false;
+    for (uint64_t i = 0; i < u * 2; ++i) {
+        uint64_t v;
+        if (!readVarint(r, v)) return false;
+    }
+    if (r.left() < 32) return false;
+    r.p += 32;
+    if (r.left() < 4 + 4 + 4 + 4 + 16) return false;
+    if (out_meta) {
+        memcpy(out_meta->abswork, r.p + 12, 16);
+        out_meta->has_abswork = true;
+    }
+    r.p += 4 + 4 + 4 + 4 + 16;
+    share_info_len = (size_t)(r.p - share_info_start);
+    if (!readVarint(r, u) || u > 128) return false;
+    ref_merkle_branch.clear();
+    for (uint64_t i = 0; i < u; ++i) {
+        if (r.left() < 32) return false;
+        uint256_t h;
+        memcpy(h.data(), r.p, 32);
+        ref_merkle_branch.push_back(h);
+        r.p += 32;
+    }
+    if (r.left() < 8) return false;
+    memcpy(&last_txout_nonce, r.p, 8);
+    r.p += 8;
+    if (r.left() < 32) return false;
+    memcpy(hash_link_state, r.p, 32);
+    r.p += 32;
+    {
+        const uint8_t* suf;
+        size_t suflen;
+        if (!readVarstr(r, suf, suflen)) return false;
+    }
+    if (!readVarint(r, hash_link_length)) return false;
+    if (!readVarint(r, u)) return false;
+    if (u > (r.left() / 32)) return false;
+    merkle_branch.clear();
+    for (uint64_t i = 0; i < u; ++i) {
+        if (r.left() < 32) return false;
+        uint256_t h;
+        memcpy(h.data(), r.p, 32);
+        merkle_branch.push_back(h);
+        r.p += 32;
+    }
+    return true;
+}
+
+std::vector<uint8_t> share_header_hash_from_wire(const uint8_t* data, size_t len, const uint8_t* identifier,
+                                                  uint32_t p2pool_segwit_activation_version) {
+    ReadCursor r{data, data + len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return {};
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return {};
+    ReadCursor cr{contents, contents + contents_len};
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32];
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    if (!parseShareContents(cr, (uint8_t)type_val, p2pool_segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                            share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                            hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                            nullptr))
+        return {};
+    std::vector<uint8_t> ref_input(8 + share_info_len);
+    memcpy(ref_input.data(), identifier, 8);
+    memcpy(ref_input.data() + 8, share_info_start, share_info_len);
+    uint256_t ref_hash = sha256d(ref_input.data(), ref_input.size());
+    ref_hash = checkMerkleLink(ref_hash, ref_merkle_branch, 0);
+    std::vector<uint8_t> link_data(32 + 8 + 4);
+    memcpy(link_data.data(), ref_hash.data(), 32);
+    memcpy(link_data.data() + 32, &last_txout_nonce, 8);
+    uint32_t zero = 0;
+    memcpy(link_data.data() + 40, &zero, 4);
+    uint8_t inner_sha[32];
+    if (hash_link_length == 0) {
+        sha256_single(link_data.data(), link_data.size(), inner_sha);
+    } else {
+        sha256_continue(hash_link_state, hash_link_length * 8, link_data.data(), link_data.size(), inner_sha);
+    }
+    uint256_t gentx_hash;
+    sha256_single(inner_sha, 32, gentx_hash.data());
+    const auto& branch = use_segwit_merkle ? segwit_merkle_branch : merkle_branch;
+    uint256_t merkle_root = checkMerkleLink(gentx_hash, branch, 0);
+    BlockHeader bh{};
+    bh.version = version;
+    bh.prev_block = prev_block;
+    bh.merkle_root = merkle_root;
+    bh.timestamp = timestamp;
+    bh.bits = bits;
+    bh.nonce = nonce;
+    uint8_t header_buf[80];
+    serialize_block_header_80(bh, header_buf);
+    uint256_t header_hash = sha256d(header_buf, 80);
+    std::vector<uint8_t> out(32);
+    memcpy(out.data(), header_hash.data(), 32);
+    return out;
+}
+
+std::optional<std::pair<std::vector<uint8_t>, uint32_t>> share_header_hash_and_bits_from_wire(
+    const uint8_t* data, size_t len, const uint8_t* identifier, uint32_t p2pool_segwit_activation_version) {
+    auto hash_bytes = share_header_hash_from_wire(data, len, identifier, p2pool_segwit_activation_version);
+    if (hash_bytes.size() != 32) return std::nullopt;
+    ReadCursor r{data, data + len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return std::nullopt;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return std::nullopt;
+    ReadCursor cr{contents, contents + contents_len};
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32];
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    if (!parseShareContents(cr, (uint8_t)type_val, p2pool_segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                            share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                            hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                            nullptr))
+        return std::nullopt;
+    return std::make_pair(std::move(hash_bytes), bits);
+}
+
+std::optional<std::pair<std::vector<uint8_t>, uint32_t>> share_header_80_and_bits_from_wire(
+    const uint8_t* data, size_t len, const uint8_t* identifier, uint32_t p2pool_segwit_activation_version) {
+    ReadCursor r{data, data + len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return std::nullopt;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return std::nullopt;
+    ReadCursor cr{contents, contents + contents_len};
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32];
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    if (!parseShareContents(cr, (uint8_t)type_val, p2pool_segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                            share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                            hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                            nullptr))
+        return std::nullopt;
+    std::vector<uint8_t> ref_input(8 + share_info_len);
+    memcpy(ref_input.data(), identifier, 8);
+    memcpy(ref_input.data() + 8, share_info_start, share_info_len);
+    uint256_t ref_hash = sha256d(ref_input.data(), ref_input.size());
+    ref_hash = checkMerkleLink(ref_hash, ref_merkle_branch, 0);
+    std::vector<uint8_t> link_data(32 + 8 + 4);
+    memcpy(link_data.data(), ref_hash.data(), 32);
+    memcpy(link_data.data() + 32, &last_txout_nonce, 8);
+    uint32_t zero = 0;
+    memcpy(link_data.data() + 40, &zero, 4);
+    uint8_t inner_sha[32];
+    if (hash_link_length == 0) {
+        sha256_single(link_data.data(), link_data.size(), inner_sha);
+    } else {
+        sha256_continue(hash_link_state, hash_link_length * 8, link_data.data(), link_data.size(), inner_sha);
+    }
+    uint256_t gentx_hash;
+    sha256_single(inner_sha, 32, gentx_hash.data());
+    const auto& branch = use_segwit_merkle ? segwit_merkle_branch : merkle_branch;
+    uint256_t merkle_root = checkMerkleLink(gentx_hash, branch, 0);
+    BlockHeader bh{};
+    bh.version = version;
+    bh.prev_block = prev_block;
+    bh.merkle_root = merkle_root;
+    bh.timestamp = timestamp;
+    bh.bits = bits;
+    bh.nonce = nonce;
+    uint8_t header_buf[80];
+    serialize_block_header_80(bh, header_buf);
+    std::vector<uint8_t> header_80(header_buf, header_buf + 80);
+    return std::make_pair(std::move(header_80), bits);
+}
+
+static double compact_bits_to_bitcoin_difficulty(uint32_t bits) {
+    const uint64_t exp = (static_cast<uint64_t>(bits) >> 24) & 0xffu;
+    const uint32_t mantissa = bits & 0xffffffu;
+    if (mantissa == 0) return 0.0;
+    const double target = static_cast<double>(mantissa) * std::ldexp(1.0, static_cast<int>(8 * (exp - 3)));
+    if (target <= 0.0) return 0.0;
+    const double diff1 = 65535.0 * std::ldexp(1.0, 208);
+    return diff1 / target;
+}
+
+bool share_wire_fill_explorer_info(const uint8_t* wire, size_t len, const uint8_t* identifier, ShareWireExplorerInfo& out,
+                                   uint32_t p2pool_segwit_activation_version) {
+    ReadCursor r{wire, wire + len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32];
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    if (!parseShareContents(cr, (uint8_t)type_val, p2pool_segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                            share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                            hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                            nullptr))
+        return false;
+    std::vector<uint8_t> ref_input(8 + share_info_len);
+    memcpy(ref_input.data(), identifier, 8);
+    memcpy(ref_input.data() + 8, share_info_start, share_info_len);
+    uint256_t ref_hash = sha256d(ref_input.data(), ref_input.size());
+    ref_hash = checkMerkleLink(ref_hash, ref_merkle_branch, 0);
+    std::vector<uint8_t> link_data(32 + 8 + 4);
+    memcpy(link_data.data(), ref_hash.data(), 32);
+    memcpy(link_data.data() + 32, &last_txout_nonce, 8);
+    uint32_t zero = 0;
+    memcpy(link_data.data() + 40, &zero, 4);
+    uint8_t inner_sha[32];
+    if (hash_link_length == 0) {
+        sha256_single(link_data.data(), link_data.size(), inner_sha);
+    } else {
+        sha256_continue(hash_link_state, hash_link_length * 8, link_data.data(), link_data.size(), inner_sha);
+    }
+    uint256_t gentx_hash;
+    sha256_single(inner_sha, 32, gentx_hash.data());
+    const auto& branch = use_segwit_merkle ? segwit_merkle_branch : merkle_branch;
+    uint256_t merkle_root = checkMerkleLink(gentx_hash, branch, 0);
+    out.version = version;
+    out.timestamp = timestamp;
+    out.bits_compact = bits;
+    out.header_nonce = nonce;
+    out.prev_block_hex = uint256_to_hex(prev_block);
+    out.merkle_root_hex = uint256_to_hex(merkle_root);
+    out.network_difficulty = compact_bits_to_bitcoin_difficulty(bits);
+    return true;
+}
+
+bool share_wire_extract_min_header_info(const uint8_t* wire, size_t wire_len, ShareWireExplorerInfo& out) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len)) return false;
+    ReadCursor cr{contents, contents + contents_len};
+
+    uint64_t version_u64 = 0;
+    if (!readVarint(cr, version_u64)) return false;
+    if (cr.left() < 32 + 12) return false;
+
+    uint32_t ts = 0;
+    uint32_t bits = 0;
+    uint32_t nonce = 0;
+    uint256_t prev{};
+    memcpy(prev.data(), cr.p, 32);
+    memcpy(&ts, cr.p + 32, 4);
+    memcpy(&bits, cr.p + 36, 4);
+    memcpy(&nonce, cr.p + 40, 4);
+
+    out.version = static_cast<uint32_t>(version_u64);
+    out.timestamp = ts;
+    out.bits_compact = bits;
+    out.header_nonce = nonce;
+    out.prev_block_hex = uint256_to_hex(prev);
+    out.merkle_root_hex.clear();
+    out.network_difficulty = compact_bits_to_bitcoin_difficulty(bits);
+    return true;
+}
+
+bool share_wire_parse_meta(const uint8_t* wire, size_t wire_len, ShareChainMeta& out,
+                             uint32_t segwit_activation_version) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32];
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    return parseShareContents(cr, (uint8_t)type_val, segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                              share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                              hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                              &out);
+}
+
+/** Compare abswork as 128-bit little-endian unsigned. */
+static int cmp_abswork16(const uint8_t a[16], const uint8_t b[16]) {
+    for (int i = 15; i >= 0; --i) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+ShareTracker::ShareTracker(const uint8_t* identifier, uint32_t segwit_activation_version)
+    : identifier_(identifier), segwit_activation_version_(segwit_activation_version) {}
+
+bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
+    ShareChainMeta meta;
+    const bool meta_ok = share_wire_parse_meta(wire, wire_len, meta, segwit_activation_version_);
+    auto hash_bytes = share_header_hash_from_wire(wire, wire_len, identifier_, segwit_activation_version_);
+    if (hash_bytes.empty()) {
+        // Compatibility fallback for newer share types that this parser doesn't fully decode yet.
+        // Keep the raw share in storage (keyed by wire hash) so P2P ingestion/history continues.
+        uint256_t raw = sha256d(wire, wire_len);
+        hash_bytes.assign(raw.data(), raw.data() + 32);
+    }
+    uint256_t key;
+    memcpy(key.data(), hash_bytes.data(), 32);
+    const std::string share_hash_hex = uint256_to_hex(key);
+    std::cout << "[DIAG] Tracker::add called: share_hash=" << share_hash_hex << std::endl;
+    StoredShare val(wire, wire + wire_len);
+    std::lock_guard<std::mutex> lock(mutex_);
+    by_hash_[key] = std::move(val);
+    if (meta_ok) {
+        meta_[key] = meta;
+        parent_share_[key] = meta.previous_share_hash;
+        if (meta.has_abswork) {
+            if (!best_share_hash_.has_value() || cmp_abswork16(meta.abswork, best_abswork_) > 0) {
+                memcpy(best_abswork_, meta.abswork, 16);
+                best_share_hash_ = key;
+            }
+        }
+    }
+    const bool added = true;
+    std::cout << "[DIAG] Tracker::add result: " << (added ? "SUCCESS" : "FAIL") << std::endl;
+    return added;
+}
+
+static bool uint256_from_bytes(const uint8_t* p, uint256_t& out) {
+    memcpy(out.data(), p, 32);
+    return true;
+}
+
+static size_t varintSize(const uint8_t* p, const uint8_t* end) {
+    if (p >= end) return 0;
+    if (*p < 0xfd) return 1;
+    if (*p == 0xfd) return 1 + 2;
+    if (*p == 0xfe) return 1 + 4;
+    return 1 + 8;
+}
+
+std::vector<StoredShare> ShareTracker::get_chain(const uint256_t& share_hash, size_t max_count,
+                                                 const std::set<uint256_t>& stops) const {
+    std::vector<StoredShare> result;
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint256_t current = share_hash;
+    for (size_t i = 0; i < max_count; ++i) {
+        auto it = by_hash_.find(current);
+        if (it == by_hash_.end()) break;
+        result.push_back(it->second);
+        if (stops.count(current)) break;
+        auto pit = parent_share_.find(current);
+        if (pit == parent_share_.end()) break;
+        current = pit->second;
+        bool is_zero = true;
+        for (int j = 0; j < 32; ++j)
+            if (current[j] != 0) {
+                is_zero = false;
+                break;
+            }
+        if (is_zero) break;
+    }
+    return result;
+}
+
+bool ShareTracker::get(const uint256_t& hash, StoredShare& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = by_hash_.find(hash);
+    if (it == by_hash_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+std::vector<std::pair<uint256_t, StoredShare>> ShareTracker::snapshot() const {
+    std::vector<std::pair<uint256_t, StoredShare>> out;
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.reserve(by_hash_.size());
+    for (const auto& kv : by_hash_) out.push_back(kv);
+    return out;
+}
+
+size_t ShareTracker::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return by_hash_.size();
+}
+
+std::optional<uint256_t> ShareTracker::best_share_hash() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return best_share_hash_;
+}
+
+bool ShareTracker::get_parent(const uint256_t& share_hash, uint256_t& out_parent) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = parent_share_.find(share_hash);
+    if (it == parent_share_.end()) return false;
+    out_parent = it->second;
+    return true;
+}
+
+size_t ShareTracker::chain_depth(const uint256_t& share_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t depth = 0;
+    uint256_t cur = share_hash;
+    constexpr size_t kMaxWalk = 500000;
+    for (;;) {
+        auto pit = parent_share_.find(cur);
+        if (pit == parent_share_.end()) break;
+        const uint256_t& parent = pit->second;
+        bool all_zero = true;
+        for (int j = 0; j < 32; ++j) {
+            if (parent[static_cast<size_t>(j)] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) break;
+        cur = parent;
+        ++depth;
+        if (depth > kMaxWalk) break;
+    }
+    return depth;
+}
+
+bool ShareTracker::is_doa(const uint256_t& share_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = meta_.find(share_hash);
+    if (it == meta_.end()) return false;
+    return it->second.stale_info == 254;
+}
+
+bool ShareTracker::get_meta(const uint256_t& share_hash, ShareChainMeta& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = meta_.find(share_hash);
+    if (it == meta_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+bool share_wire_extract_weights_for_generation(const uint8_t* wire, size_t wire_len,
+                                               uint32_t* out_share_bits_compact, uint16_t* out_donation,
+                                               std::array<uint8_t, 20>* out_pubkey_hash,
+                                               uint32_t p2pool_segwit_activation_version) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    uint8_t share_type = static_cast<uint8_t>(type_val);
+    const bool share_info_segwit =
+        p2pool_segwit_activation_version > 0 && static_cast<uint32_t>(share_type) >= p2pool_segwit_activation_version;
+    uint64_t u;
+    if (!readVarint(cr, u)) return false;
+    if (cr.left() < 32 + 12) return false;
+    cr.p += 32 + 12;
+    if (cr.left() < 32) return false;
+    cr.p += 32;
+    if (!readVarint(cr, u)) return false;
+    if (cr.left() < u) return false;
+    cr.p += static_cast<size_t>(u);
+    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
+    if (cr.left() < share_nonce_bytes) return false;
+    cr.p += share_nonce_bytes;
+    if (share_type >= 34) {
+        const uint8_t* addr_ptr = nullptr;
+        size_t addr_len = 0;
+        if (!readVarstr(cr, addr_ptr, addr_len)) return false;
+        if (addr_len == 0) return false;
+        std::string addr(reinterpret_cast<const char*>(addr_ptr), addr_len);
+        std::optional<std::string> dec;
+        // Prefer VTC address formats, then common legacy formats.
+        dec = decode_address_p2pkh(addr, 0x47);
+        if (!dec) dec = decode_address_p2sh(addr, 0x05);
+        if (!dec) dec = decode_address(addr, 0x47, "vtc");
+        if (!dec) dec = decode_address(addr, 0x00, "bc");
+        if (!dec) dec = decode_address(addr, 0x30, "ltc");
+        if (!dec) dec = decode_address(addr, 0x1e, "dgb");
+        if (!dec || dec->size() != 20) return false;
+        memcpy(out_pubkey_hash->data(), dec->data(), 20);
+        if (cr.left() < 8 + 2 + 1) return false;
+        cr.p += 8;
+    } else {
+        if (cr.left() < 20 + 8 + 2 + 1) return false;
+        memcpy(out_pubkey_hash->data(), cr.p, 20);
+        cr.p += 20 + 8;
+    }
+    uint16_t don = static_cast<uint16_t>(cr.p[0]) | (static_cast<uint16_t>(cr.p[1]) << 8);
+    *out_donation = don;
+    cr.p += 2 + 1;
+    if (!readVarint(cr, u)) return false;
+    if (share_info_segwit) {
+        if (!readVarint(cr, u)) return false;
+        if (u > (cr.left() / 32)) return false;
+        for (uint64_t i = 0; i < u; ++i) {
+            if (cr.left() < 32) return false;
+            cr.p += 32;
+        }
+        if (cr.left() < 32) return false;
+        cr.p += 32;
+    }
+    if (!readVarint(cr, u)) return false;
+    if (u > (cr.left() / 32)) return false;
+    cr.p += static_cast<size_t>(u) * 32;
+    if (!readVarint(cr, u)) return false;
+    for (uint64_t i = 0; i < u * 2; ++i) {
+        uint64_t v;
+        if (!readVarint(cr, v)) return false;
+    }
+    if (cr.left() < 32) return false;
+    cr.p += 32;
+    if (cr.left() < 4 + 4) return false;
+    cr.p += 4;
+    memcpy(out_share_bits_compact, cr.p, 4);
+    return true;
+}
+
+bool share_wire_extract_min_header_timestamp(const uint8_t* wire, size_t wire_len, uint32_t* out_ts) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    uint64_t u;
+    if (!readVarint(cr, u)) return false;
+    if (cr.left() < 32 + 4) return false;
+    cr.p += 32;
+    memcpy(out_ts, cr.p, 4);
+    return true;
+}
+
+static bool skip_min_header_in_contents(ReadCursor& cr) {
+    uint64_t u;
+    if (!readVarint(cr, u)) return false;
+    if (cr.left() < 32 + 12) return false;
+    cr.p += 32 + 12;
+    return true;
+}
+
+/** After min_header: share_info. Optionally fill new_tx hashes and/or max_bits (floating compact). */
+static bool parse_share_info_tx_and_max(ReadCursor& cr, uint8_t share_type, uint32_t segwit_activation_version,
+                                        std::vector<uint256_t>* out_new_hashes, uint32_t* out_max_bits) {
+    const bool share_info_segwit =
+        segwit_activation_version > 0 && static_cast<uint32_t>(share_type) >= segwit_activation_version;
+    uint64_t u;
+    if (cr.left() < 32) return false;
+    cr.p += 32;
+    if (!readVarint(cr, u)) return false;
+    if (cr.left() < (size_t)u) return false;
+    cr.p += (size_t)u;
+    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
+    if (cr.left() < share_nonce_bytes) return false;
+    cr.p += share_nonce_bytes;
+    if (share_type >= 34) {
+        const uint8_t* addr_ptr = nullptr;
+        size_t addr_len = 0;
+        if (!readVarstr(cr, addr_ptr, addr_len)) return false;
+        if (cr.left() < 8 + 2 + 1) return false;
+        cr.p += 8 + 2 + 1;
+    } else {
+        if (cr.left() < 20 + 8 + 2 + 1) return false;
+        cr.p += 20 + 8 + 2 + 1;
+    }
+    if (!readVarint(cr, u)) return false;
+    if (share_info_segwit) {
+        if (!readVarint(cr, u)) return false;
+        if (u > ((cr.left() >= 32 ? (cr.left() - 32) : 0) / 32)) return false;
+        if (cr.left() < u * 32 + 32) return false;
+        cr.p += u * 32 + 32;
+    }
+    if (!readVarint(cr, u)) return false;
+    if (u > (cr.left() / 32)) return false;
+    if (out_new_hashes) {
+        out_new_hashes->clear();
+        out_new_hashes->reserve((size_t)u);
+        for (uint64_t i = 0; i < u; ++i) {
+            if (cr.left() < 32) return false;
+            uint256_t h;
+            memcpy(h.data(), cr.p, 32);
+            out_new_hashes->push_back(h);
+            cr.p += 32;
+        }
+    } else {
+        if (cr.left() < (size_t)u * 32) return false;
+        cr.p += (size_t)u * 32;
+    }
+    if (!readVarint(cr, u)) return false;
+    for (uint64_t i = 0; i < u * 2; ++i) {
+        uint64_t v;
+        if (!readVarint(cr, v)) return false;
+    }
+    if (cr.left() < 32) return false;
+    cr.p += 32;
+    if (cr.left() < 4) return false;
+    if (out_max_bits) {
+        uint32_t le = 0;
+        memcpy(&le, cr.p, 4);
+        *out_max_bits = le;
+    }
+    return true;
+}
+
+bool share_wire_extract_new_transaction_hashes(const uint8_t* wire, size_t wire_len, std::vector<uint256_t>& out,
+                                               uint32_t p2pool_segwit_activation_version) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len)) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    if (!skip_min_header_in_contents(cr)) return false;
+    return parse_share_info_tx_and_max(cr, (uint8_t)type_val, p2pool_segwit_activation_version, &out, nullptr);
+}
+
+bool share_wire_extract_max_bits_compact(const uint8_t* wire, size_t wire_len, uint32_t* out_max_bits_compact,
+                                         uint32_t p2pool_segwit_activation_version) {
+    if (!out_max_bits_compact) return false;
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents;
+    size_t contents_len;
+    if (!readVarstr(r, contents, contents_len)) return false;
+    ReadCursor cr{contents, contents + contents_len};
+    if (!skip_min_header_in_contents(cr)) return false;
+    return parse_share_info_tx_and_max(cr, (uint8_t)type_val, p2pool_segwit_activation_version, nullptr,
+                                       out_max_bits_compact);
+}
+
+static std::string json_hex_array_sorted(std::vector<std::string> hexes) {
+    std::sort(hexes.begin(), hexes.end());
+    std::string out = "[";
+    bool first = true;
+    for (const auto& h : hexes) {
+        if (!first) out += ',';
+        first = false;
+        out += '\"';
+        out += h;
+        out += '\"';
+    }
+    out += ']';
+    return out;
+}
+
+std::string share_tracker_web_best_share_hash_json(const ShareTracker& tr) {
+    const auto b = tr.best_share_hash();
+    if (!b) return "null"; /**< JSON null — не настоящий хеш; иначе classic ведёт на share.html из нулей. */
+    const std::string hex = uint256_to_hex(*b);
+    return std::string("\"") + hex + "\"";
+}
+
+std::string share_tracker_web_heads_json(const ShareTracker& tr) {
+    const auto snap = tr.snapshot();
+    std::set<uint256_t> referred_as_parent;
+    for (const auto& pr : snap) {
+        uint256_t p{};
+        if (tr.get_parent(pr.first, p) && !uint256_is_zero(p)) referred_as_parent.insert(p);
+    }
+    std::vector<std::string> hexes;
+    for (const auto& pr : snap) {
+        if (!referred_as_parent.count(pr.first)) hexes.push_back(uint256_to_hex(pr.first));
+    }
+    return json_hex_array_sorted(std::move(hexes));
+}
+
+std::string share_tracker_web_tails_json(const ShareTracker& tr) {
+    const auto snap = tr.snapshot();
+    std::set<uint256_t> keyset;
+    for (const auto& pr : snap) keyset.insert(pr.first);
+    std::vector<std::string> hexes;
+    for (const auto& pr : snap) {
+        uint256_t p{};
+        if (!tr.get_parent(pr.first, p)) continue;
+        if (uint256_is_zero(p) || !keyset.count(p)) hexes.push_back(uint256_to_hex(pr.first));
+    }
+    return json_hex_array_sorted(std::move(hexes));
+}
+
+std::string share_tracker_web_verified_heads_json(const ShareTracker& tr) {
+    return share_tracker_web_heads_json(tr);
+}
+
+std::string share_tracker_web_verified_tails_json(const ShareTracker& tr) {
+    return share_tracker_web_tails_json(tr);
+}
+
+} // namespace p2pool

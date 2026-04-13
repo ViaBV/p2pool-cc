@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P2Pool</title>
+<style>
+  body { font-family: Verdana, Arial, sans-serif; background: #fff; color: #000; margin: 12px 16px 32px; font-size: 14px; line-height: 1.35; }
+  h1 { font-size: 2rem; font-weight: bold; margin: 0 0 8px; }
+  h2 { font-size: 2rem; margin: 1.25rem 0 0.5rem; }
+  a { color: #00c; }
+  .topnav { margin-bottom: 10px; }
+  .muted { color: #444; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; max-width: 960px; margin-top: 6px; }
+  th, td { border: 1px solid #999; padding: 2px 4px; text-align: left; vertical-align: top; }
+  th { background: #eee; font-weight: normal; }
+  .hash { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+  .row { margin: 4px 0; }
+  .note { color: #666; font-size: 12px; margin-top: 8px; max-width: 960px; }
+</style>
+</head>
+<body>
+
+<h1>P2Pool <span id="symbol">BTC</span></h1>
+<div class="topnav">
+  <a href="graphs.html?Day">Graphs</a> (hashrate + RPC)
+  &nbsp;·&nbsp;
+  <a href="../..">Modern status (p2pool-cc)</a>
+  &nbsp;·&nbsp;
+  <a href="../../recent">Recent blocks/shares</a>
+  &nbsp;·&nbsp;
+  <a href="../../stats">JSON</a>
+</div>
+
+<p class="row"><strong>Version:</strong> <span id="ver">…</span></p>
+<p class="row"><strong>Pool rate (this node, est.):</strong> <span id="poolRate">—</span></p>
+<p class="row"><strong>Total pool hashrate (same estimate):</strong> <span id="totalHr">—</span></p>
+<p class="row"><strong>Blockchain network hashrate (RPC):</strong> <span id="chainHr">—</span></p>
+<p class="row"><strong>Global pool rate (sharechain):</strong> <span id="globalPoolHr">—</span></p>
+<p class="row"><strong>Share difficulty:</strong> <span id="shareDiff">—</span></p>
+<p class="row"><strong>Node uptime:</strong> <span id="uptime">—</span></p>
+<p class="row"><strong>Peers:</strong> <span id="peersOut">—</span> out, <span id="peersIn">—</span> in</p>
+<p class="row"><strong>Local rate (sum of workers on this node):</strong> <span id="localRate">—</span></p>
+<p class="row"><strong>Expected time to share:</strong> <span id="ettShare">—</span></p>
+<p class="row"><strong>Client ping:</strong> <span id="clientPing">measuring…</span> <button id="clientPingBtn">Measure now</button></p>
+<p class="row muted" id="clientPingHistory">Ping history: —</p>
+<p class="row"><strong>Shares:</strong> <span id="sharesTotal">—</span> total (<span id="sharesOrphan">—</span> P2P 1h, <span id="sharesDead">—</span> Stratum rejected)</p>
+<p class="row"><strong>Efficiency:</strong> <span id="eff">—</span></p>
+<p class="row"><strong>Payout if a block were found NOW:</strong> <span id="payoutNow">—</span> to <span id="payoutAddr">—</span>. <strong>Expected after mining for 24 hours:</strong> <span id="payout24">—</span> per block.</p>
+<p class="row"><strong>Current block value:</strong> <span id="blkVal">—</span> &nbsp; <strong>Expected time to block:</strong> <span id="ettBlock">—</span></p>
+
+<p class="note" id="shareChainHint" style="display:none;margin-top:6px;max-width:960px"></p>
+<h2>Share explorer</h2>
+<p><strong>Best share:</strong> <span id="bestShare">—</span></p>
+<p><strong>Verified heads:</strong> <span id="vHeads">—</span></p>
+<p><strong>Heads:</strong> <span id="heads">—</span></p>
+<p><strong>Verified tails:</strong> <span id="vTails">—</span></p>
+<p><strong>Tails:</strong> <span id="tails">—</span></p>
+<p><strong>My shares:</strong> <span id="myShares">—</span></p>
+
+<h2>Blocks found in last day:</h2>
+<table>
+  <thead><tr><th>time</th><th>number</th><th>hash / explorer</th><th>share</th></tr></thead>
+  <tbody id="blkBody"><tr><td colspan="4">Loading…</td></tr></tbody>
+</table>
+
+<h2>Sharechain miners (P2P, this node)</h2>
+<p class="note" style="margin-bottom:0.35rem">Окна 15m / 1h / 24h из <code>/stats</code> → <code>sharechain_miner_rows</code>. JSON: <a id="scmDebugLink" href="#">/debug/miners</a></p>
+<table>
+  <thead><tr><th>Address</th><th>15m</th><th>1h</th><th>24h</th><th>Shares (24h)</th></tr></thead>
+  <tbody id="scmBody"><tr><td colspan="5">Loading…</td></tr></tbody>
+</table>
+
+<h2>Payouts if a block were found NOW:</h2>
+<table>
+  <thead><tr><th>address</th><th>amount in</th></tr></thead>
+  <tbody id="payBody"><tr><td colspan="2">—</td></tr></tbody>
+</table>
+
+<p class="note" style="margin-top:1.5rem"><a href="https://t.me/p2poolru" target="_blank" rel="noopener">t.me/p2poolru</a> · p2pool-cc</p>
+
+<script>
+/** Пул на своём порту: префикс ''. За nginx <code>/bch/static/classic/</code> → префикс <code>/bch</code>, чтобы /stats и /share_json попадали в тот же пул. */
+function poolUrlPath(path) {
+  const p = window.location.pathname || '';
+  const i = p.indexOf('/static/classic');
+  if (i >= 0) return p.slice(0, i) + path;
+  const j = p.indexOf('/classic/');
+  if (j >= 0) return p.slice(0, j) + path;
+  return path;
+}
+
+function explorerBlock(net) {
+  switch (net) {
+    case 'bitcoin': return 'https://mempool.space/block/';
+    case 'bitcoincash': return 'https://blockchair.com/bitcoin-cash/block/';
+    case 'digibyte': return 'https://digiexplorer.info/block/';
+    case 'dash': return 'https://blockchair.com/dash/block/';
+    case 'dash_testnet': return 'https://blockchair.com/dash-testnet/block/';
+    default: return 'https://blockchair.com/litecoin/block/';
+  }
+}
+function explorerAddress(net) {
+  switch (net) {
+    case 'bitcoin': return 'https://mempool.space/address/';
+    case 'bitcoincash': return 'https://blockchair.com/bitcoin-cash/address/';
+    case 'digibyte': return 'https://digiexplorer.info/address/';
+    case 'dash': return 'https://blockchair.com/dash/address/';
+    case 'dash_testnet': return 'https://blockchair.com/dash-testnet/address/';
+    default: return 'https://blockchair.com/litecoin/address/';
+  }
+}
+
+function isPlaceholderShareHash(h) {
+  return typeof h === 'string' && /^0{64}$/i.test(h);
+}
+
+function shortHash(h) {
+  if (!h) return '—';
+  return h.length > 8 ? h.slice(-8) : h;
+}
+
+function joinShortHashes(arr, maxN) {
+  const n = Math.min(arr.length, maxN);
+  if (!n) return '—';
+  let out = [];
+  for (let i = 0; i < n; i++) out.push(shortHash(arr[i]));
+  return out.join(' ');
+}
+
+function shareLink(hash) {
+  if (!hash || isPlaceholderShareHash(hash)) return '—';
+  const h = escapeHtml(hash);
+  return '<a href="share.html#' + h + '">' + escapeHtml(shortHash(hash)) + '</a>';
+}
+
+function joinShareLinks(arr, maxN) {
+  const n = Math.min(arr.length, maxN);
+  if (!n) return '—';
+  let out = [];
+  for (let i = 0; i < n; i++) out.push(shareLink(arr[i]));
+  return out.join(' ');
+}
+
+function formatHs(hs) {
+  if (hs == null || !isFinite(hs) || hs <= 0) return '—';
+  var v = hs, suf = ' H/s';
+  if (v >= 1e15) { v /= 1e15; suf = ' PH/s'; }
+  else if (v >= 1e12) { v /= 1e12; suf = ' TH/s'; }
+  else if (v >= 1e9) { v /= 1e9; suf = ' GH/s'; }
+  else if (v >= 1e6) { v /= 1e6; suf = ' MH/s'; }
+  else if (v >= 1e3) { v /= 1e3; suf = ' kH/s'; }
+  return (Math.round(v * 10000) / 10000) + suf;
+}
+
+/** Саты → монета (1e8) + саты в скобках */
+function formatPayoutSats(sat, symbol) {
+  if (sat == null || !isFinite(sat) || sat <= 0) return '—';
+  var c = sat / 1e8;
+  return c.toFixed(4) + ' ' + symbol;
+}
+
+async function refresh() {
+  try {
+    const statsUrl = poolUrlPath('/stats');
+    const r = await fetch(statsUrl, { cache: 'no-store' });
+    if (!r.ok) {
+      document.getElementById('blkBody').innerHTML =
+        '<tr><td colspan="4">HTTP ' + r.status + ' loading ' + escapeHtml(statsUrl) + '</td></tr>';
+      return;
+    }
+    const j = await r.json();
+    if (j.error === 'rate_limited') {
+      document.getElementById('blkBody').innerHTML =
+        '<tr><td colspan="4">/stats rate limited — подождите или откройте с другого IP</td></tr>';
+      return;
+    }
+    const net = j.network || '';
+    const symbolMap = { bitcoin: 'BTC', bitcoincash: 'BCH', litecoin: 'LTC', digibyte: 'DGB', dash: 'DASH', dash_testnet: 'DASH' };
+    document.getElementById('symbol').textContent = symbolMap[net] || net.toUpperCase() || 'COIN';
+    document.getElementById('ver').textContent =
+      'p2pool-cc ' + (j.p2pool_cc_version || '0.1.0') + ' · protocol ' + (j.protocol_version || '—') +
+      ' · ' + (j.pow_algo || '') + ' · fee ' + (j.node_fee_pct != null ? j.node_fee_pct : '—') + '% / donation ' + (j.node_donation_pct != null ? j.node_donation_pct : '—') + '%';
+
+    document.getElementById('uptime').textContent = j.uptime_formatted || '—';
+    document.getElementById('peersOut').textContent = j.p2p_peers_out != null ? j.p2p_peers_out : '—';
+    document.getElementById('peersIn').textContent = j.p2p_peers_in != null ? j.p2p_peers_in : '—';
+    const sharesP2p = (j.recent_shares_1h_count != null) ? j.recent_shares_1h_count : j.recent_shares_7d_count;
+    const stAcc = (j.stratum_accepted_shares_total != null && j.stratum_accepted_shares_total !== undefined)
+      ? Number(j.stratum_accepted_shares_total) : 0;
+    const stRej = (j.stratum_rejected_shares_total != null && j.stratum_rejected_shares_total !== undefined)
+      ? Number(j.stratum_rejected_shares_total) : 0;
+    document.getElementById('sharesTotal').textContent = String(stAcc) + ' Stratum accepted';
+    document.getElementById('sharesOrphan').textContent =
+      (sharesP2p != null && sharesP2p > 0) ? String(sharesP2p) : '0';
+    document.getElementById('sharesDead').textContent = stRej > 0 ? String(stRej) : '0';
+    var hint = document.getElementById('shareChainHint');
+    if (hint) {
+      var rs = (j.recent_shares || []).length;
+      if (rs === 0 && (net === 'bitcoincash' || net === 'dash' || net === 'dash_testnet')) {
+        hint.style.display = 'block';
+        hint.textContent =
+          'Share explorer ниже — хэши шар в P2P sharechain. На ' + (net === 'bitcoincash' ? 'BCH' : 'Dash') +
+          ' локальный Stratum не заполняет этот список; принятые решения майнеров — в счётчике Stratum accepted и в логе P2POOL_MINING_LOG.';
+      } else if (rs === 0 && stAcc > 0) {
+        hint.style.display = 'block';
+        hint.textContent = 'В P2P-журнале шар пока пусто; принятые Stratum-шары учтены в счётчике выше.';
+      } else {
+        hint.style.display = 'none';
+        hint.textContent = '';
+      }
+    }
+
+    document.getElementById('shareDiff').textContent =
+      j.stratum_share_difficulty != null
+        ? String(j.stratum_share_difficulty) + (j.vardiff_enabled ? ' (start; vardiff on)' : ' (fixed)')
+        : '—';
+    var poolHr = j.pool_hashrate_hs_est;
+    document.getElementById('poolRate').textContent = formatHs(poolHr);
+    document.getElementById('totalHr').textContent = formatHs(poolHr);
+    var sumLocal = 0;
+    if (j.miner_rows && j.miner_rows.length) {
+      j.miner_rows.forEach(function (m) { if (m.hashrate_hs > 0) sumLocal += m.hashrate_hs; });
+    }
+    document.getElementById('localRate').textContent = sumLocal > 0 ? formatHs(sumLocal) : formatHs(poolHr);
+    document.getElementById('chainHr').textContent =
+      (j.chain_network_hashrate_hs != null && isFinite(j.chain_network_hashrate_hs) && j.chain_network_hashrate_hs > 0)
+        ? (formatHs(j.chain_network_hashrate_hs) + ' (getnetworkhashps)')
+        : '—';
+    var gph = j.sharechain_global_pool_hashrate_hs;
+    var gdoa = (j.sharechain_global_doa_hashrate_hs != null && isFinite(j.sharechain_global_doa_hashrate_hs)) ? j.sharechain_global_doa_hashrate_hs : 0;
+    var gdof = (j.sharechain_global_doa_frac != null && isFinite(j.sharechain_global_doa_frac)) ? j.sharechain_global_doa_frac : 0;
+    if (gph != null && isFinite(gph) && gph > 0) {
+      document.getElementById('globalPoolHr').textContent =
+        formatHs(gph) + ' (DOA ' + formatHs(gdoa) + ' / ' + (gdof * 100).toFixed(2) + '%)';
+    } else {
+      document.getElementById('globalPoolHr').textContent =
+        '— (нужна цепочка ≥10 шар в локальном трекере; после P2P к jtoomim появится оценка как в Python)';
+    }
+    (function () {
+      var dlink = document.getElementById('scmDebugLink');
+      if (dlink) dlink.href = poolUrlPath('/debug/miners');
+      var scb = document.getElementById('scmBody');
+      if (!scb) return;
+      scb.innerHTML = '';
+      var sc = j.sharechain_miner_rows;
+      if (!sc || !sc.length) {
+        scb.innerHTML = '<tr><td colspan="5" style="color:#666">Нет данных (мало шар в трекере за 24h или не разобран share_data).</td></tr>';
+        return;
+      }
+      var ax = explorerAddress(net);
+      for (var si = 0; si < sc.length && si < 200; si++) {
+        var m = sc[si];
+        var tr = document.createElement('tr');
+        var addr = m.address || '';
+        var short = m.address_short || addr;
+        var cell = (addr.indexOf('script:') === 0)
+          ? '<span class="hash">' + escapeHtml(short) + '</span>'
+          : '<a href="' + ax + escapeHtml(addr) + '" target="_blank" rel="noopener">' + escapeHtml(short) + '</a>';
+        tr.innerHTML = '<td class="hash">' + cell + '</td><td>' + formatHs(m.hashrate_15m_hs) + '</td><td>' + formatHs(m.hashrate_1h_hs) + '</td><td>' + formatHs(m.hashrate_24h_hs) + '</td><td>' + (m.shares_seen_24h != null ? String(m.shares_seen_24h) : '—') + '</td>';
+        scb.appendChild(tr);
+      }
+    })();
+    var ett = (j.miner_rows && j.miner_rows.length && j.miner_rows[0].time_to_share_sec > 0)
+      ? ('~' + Math.round(j.miner_rows[0].time_to_share_sec) + ' s (1st worker)')
+      : (j.vardiff_target_sec ? ('~' + j.vardiff_target_sec + ' s target') : '—');
+    document.getElementById('ettShare').textContent = ett;
+    document.getElementById('eff').textContent = '—';
+    var fee = (j.node_fee_pct != null ? j.node_fee_pct : 1) / 100;
+    var cb = j.coinbase_value_sats || 0;
+    var sym = symbolMap[net] || 'COIN';
+    var cp = j.current_payouts;
+    var cpEntries = (cp && typeof cp === 'object') ? Object.keys(cp).map(function (k) { return [k, Number(cp[k])]; }).filter(function (x) { return x[0] && isFinite(x[1]) && x[1] > 0; }) : [];
+    cpEntries.sort(function (a, b) { return b[1] - a[1]; });
+    if (cpEntries.length) {
+      var mine = null;
+      if (j.miner_rows && j.miner_rows.length) {
+        var b0 = (j.miner_rows[0].address || '').trim();
+        for (var ii = 0; ii < cpEntries.length; ii++) {
+          if (cpEntries[ii][0] === b0 || cpEntries[ii][0].indexOf(b0) === 0) { mine = cpEntries[ii]; break; }
+        }
+      }
+      var pick = mine || cpEntries[0];
+      document.getElementById('payoutNow').textContent =
+        formatPayoutSats(pick[1] * 1e8, sym) + ' (sharechain / get_current_txouts)';
+      document.getElementById('payoutAddr').textContent = pick[0];
+    } else {
+      document.getElementById('payoutNow').textContent =
+        (cb > 0 && j.miner_rows && j.miner_rows.length)
+          ? formatPayoutSats(cb * (1 - fee) * j.miner_rows[0].predicted_payout_frac, sym) + ' (1st worker est.)'
+          : '—';
+      document.getElementById('payoutAddr').textContent =
+        (j.miner_rows && j.miner_rows.length && (j.miner_rows[0].address || j.miner_rows[0].full_user))
+          ? (j.miner_rows[0].address || j.miner_rows[0].full_user)
+          : '—';
+    }
+    document.getElementById('payout24').textContent = '—';
+    document.getElementById('blkVal').textContent = cb > 0 ? formatPayoutSats(cb, sym).replace(/^~/, '≈ ') : '—';
+    document.getElementById('ettBlock').textContent = '—';
+    var webExplorerOk = false;
+    try {
+      var opt = { cache: 'no-store' };
+      var rb = await fetch(poolUrlPath('/web/best_share_hash'), opt);
+      var rVH = await fetch(poolUrlPath('/web/verified_heads'), opt);
+      var rH = await fetch(poolUrlPath('/web/heads'), opt);
+      var rVT = await fetch(poolUrlPath('/web/verified_tails'), opt);
+      var rT = await fetch(poolUrlPath('/web/tails'), opt);
+      var rMy = await fetch(poolUrlPath('/web/my_share_hashes50'), opt);
+      if (rb.ok && rVH.ok && rH.ok && rVT.ok && rT.ok && rMy.ok) {
+        var best = await rb.json();
+        var vHeadsArr = await rVH.json();
+        var headsArr = await rH.json();
+        var vTailsArr = await rVT.json();
+        var tailsArr = await rT.json();
+        var myArr = await rMy.json();
+        var bestStr = (best === null || best === undefined) ? '' : (typeof best === 'string' ? best : '');
+        if (isPlaceholderShareHash(bestStr)) bestStr = '';
+        var hasWebShareData = !!bestStr ||
+          (Array.isArray(vHeadsArr) && vHeadsArr.length) ||
+          (Array.isArray(headsArr) && headsArr.length) ||
+          (Array.isArray(vTailsArr) && vTailsArr.length) ||
+          (Array.isArray(tailsArr) && tailsArr.length) ||
+          (Array.isArray(myArr) && myArr.length);
+        if (hasWebShareData) {
+          document.getElementById('bestShare').innerHTML = shareLink(bestStr);
+          document.getElementById('vHeads').innerHTML = joinShareLinks(Array.isArray(vHeadsArr) ? vHeadsArr : [], 50);
+          document.getElementById('heads').innerHTML = joinShareLinks(Array.isArray(headsArr) ? headsArr : [], 50);
+          document.getElementById('vTails').innerHTML = joinShareLinks(Array.isArray(vTailsArr) ? vTailsArr : [], 50);
+          document.getElementById('tails').innerHTML = joinShareLinks(Array.isArray(tailsArr) ? tailsArr : [], 50);
+          document.getElementById('myShares').innerHTML = joinShareLinks(Array.isArray(myArr) ? myArr : [], 50);
+          webExplorerOk = true;
+        }
+      }
+    } catch (e) { webExplorerOk = false; }
+    const shareRows = (j.recent_shares || []);
+    const shareHashes = shareRows.map(function (x) { return x.hash || x.hash_hex; }).filter(Boolean);
+    if (!webExplorerOk) {
+      document.getElementById('bestShare').innerHTML = shareLink(shareHashes[0] || '');
+      document.getElementById('vHeads').innerHTML = joinShareLinks(shareHashes.slice(0, 5), 5);
+      document.getElementById('heads').innerHTML = joinShareLinks(shareHashes.slice(0, 5), 5);
+      document.getElementById('vTails').innerHTML = joinShareLinks(shareHashes.slice(-5), 5);
+      document.getElementById('tails').innerHTML = joinShareLinks(shareHashes.slice(-5), 5);
+      document.getElementById('myShares').innerHTML = joinShareLinks(shareHashes, 50);
+    }
+
+    const blocks = j.recent_blocks_all || j.recent_blocks || [];
+    const ex = explorerBlock(net);
+    const tb = document.getElementById('blkBody');
+    tb.innerHTML = '';
+    const maxRows = 40;
+    for (let i = 0; i < blocks.length && i < maxRows; i++) {
+      const b = blocks[i];
+      const tr = document.createElement('tr');
+      const h = b.height > 0 ? String(b.height) : '—';
+      tr.innerHTML =
+        '<td>' + escapeHtml(b.when || '—') + '</td>' +
+        '<td>' + escapeHtml(h) + '</td>' +
+        '<td class="hash"><a href="' + ex + escapeHtml(b.hash) + '" target="_blank" rel="noopener">' + escapeHtml(b.hash) + '</a></td>' +
+        '<td>' + shareLink((shareHashes.length > i) ? shareHashes[i] : '') + '</td>';
+      tb.appendChild(tr);
+    }
+    if (tb.rows.length === 0) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td colspan="4">—</td>';
+      tb.appendChild(tr);
+    }
+
+    const details = j.stratum_workers_detail;
+    const workers = j.stratum_workers || [];
+    const miners = j.miner_rows || [];
+    const pb = document.getElementById('payBody');
+    const addrEx = explorerAddress(net);
+    pb.innerHTML = '';
+    if (cpEntries.length) {
+      cpEntries.forEach(function (row) {
+        const addr = row[0];
+        const coins = row[1];
+        const tr = document.createElement('tr');
+        var cell;
+        if (addr.indexOf('script:') === 0) {
+          cell = '<span class="hash">' + escapeHtml(addr) + '</span>';
+        } else {
+          cell = '<a href="' + addrEx + escapeHtml(addr) + '" target="_blank" rel="noopener">' + escapeHtml(addr) + '</a>';
+        }
+        tr.innerHTML = '<td class="hash">' + cell + '</td><td>' + formatPayoutSats(coins * 1e8, sym) + '</td>';
+        pb.appendChild(tr);
+      });
+    } else if (miners.length) {
+      miners.forEach(function (m) {
+        const tr = document.createElement('tr');
+        const base = m.address || '';
+        const wk = m.worker || '';
+        const cell = wk
+          ? '<a href="' + addrEx + escapeHtml(base) + '" target="_blank" rel="noopener">' + escapeHtml(base) + '</a>' +
+            '<span style="color:#666">.' + escapeHtml(wk) + '</span>'
+          : '<a href="' + addrEx + escapeHtml(base) + '" target="_blank" rel="noopener">' + escapeHtml(m.full_user || '') + '</a>';
+        var sat = cb * (1 - fee) * (m.predicted_payout_frac || 0);
+        tr.innerHTML = '<td class="hash">' + cell + '</td><td>' + (sat > 0 ? formatPayoutSats(sat, sym) : '—') + '</td>';
+        pb.appendChild(tr);
+      });
+    } else if (details && details.length) {
+      details.forEach(function (d) {
+        const tr = document.createElement('tr');
+        const base = d.address || d.full || '';
+        const wk = d.worker || '';
+        const cell = wk
+          ? '<a href="' + addrEx + escapeHtml(base) + '" target="_blank" rel="noopener">' + escapeHtml(base) + '</a>' +
+            '<span style="color:#666">.' + escapeHtml(wk) + '</span>'
+          : '<a href="' + addrEx + escapeHtml(base) + '" target="_blank" rel="noopener">' + escapeHtml(d.full) + '</a>';
+        tr.innerHTML = '<td class="hash">' + cell + '</td><td>—</td>';
+        pb.appendChild(tr);
+      });
+    } else if (workers.length === 0) {
+      var emptyMsg = (net === 'bitcoincash' || net === 'dash' || net === 'dash_testnet')
+        ? 'Нет строк: таблица заполняется из <strong>current_payouts</strong> (математика sharechain как в Python). Сейчас пусто — нет синхронизированной цепочки шар (обычно <strong>0 P2P-пиров</strong>) или нет шаблона блока.'
+        : 'Нет данных для таблицы (нет майнеров и пустой sharechain).';
+      pb.innerHTML = '<tr><td colspan="2" style="color:#666;font-size:13px">' + emptyMsg + '</td></tr>';
+    } else {
+      workers.forEach(function (w) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="hash">' + escapeHtml(w) + '</td><td>—</td>';
+        pb.appendChild(tr);
+      });
+    }
+  } catch (e) {
+    document.getElementById('blkBody').innerHTML =
+      '<tr><td colspan="4">Failed to load stats (' + escapeHtml(String(e && e.message ? e.message : e)) + ')</td></tr>';
+  }
+}
+
+function escapeHtml(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+refresh();
+setInterval(refresh, 20000);
+
+const pingKey = 'p2pool_client_ping_hist_v1';
+function pingLoad() { try { return JSON.parse(localStorage.getItem(pingKey) || '[]'); } catch (e) { return []; } }
+function pingSave(a) { try { localStorage.setItem(pingKey, JSON.stringify(a)); } catch (e) {} }
+function pingDraw(a) {
+  document.getElementById('clientPingHistory').textContent =
+    'Ping history: ' + (a.length ? a.map(v => v + ' ms').join(', ') : '—');
+}
+async function pingSnap() {
+  const t0 = performance.now();
+  try {
+    await fetch(poolUrlPath('/stats') + '?ping=' + Date.now(), { cache: 'no-store' });
+    const ms = Math.round(performance.now() - t0);
+    document.getElementById('clientPing').textContent = ms + ' ms';
+    let a = pingLoad();
+    a.push(ms);
+    if (a.length > 10) a = a.slice(a.length - 10);
+    pingSave(a);
+    pingDraw(a);
+  } catch (e) {
+    document.getElementById('clientPing').textContent = 'ошибка';
+  }
+}
+document.getElementById('clientPingBtn').addEventListener('click', pingSnap);
+pingDraw(pingLoad());
+pingSnap();
+setInterval(pingSnap, 30000);
+</script>
+</body>
+</html>

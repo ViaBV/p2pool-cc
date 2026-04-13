@@ -1,0 +1,13 @@
+# p2pool-cc Bitcoin config
+# Copy to bitcoin.conf and edit
+
+rpc_user=bitcoinrpc
+rpc_password=your_rpc_password_here
+address=1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+
+# fallback_address: when miner address invalid, use this (e.g. p2pool donation)
+
+# optional:
+# rpc_host=127.0.0.1
+# stratum_port=9332  (stratum+web один порт, Python p2pool)
+# p2p_port=9333      (Python p2pool P2P_PORT)

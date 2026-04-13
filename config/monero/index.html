@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Monero P2Pool · XMR</title>
+  <style>
+    :root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922;--orange:#d29922}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:'JetBrains Mono','Fira Code',monospace;background:var(--bg);color:var(--text);min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:2rem}
+    .container{max-width:680px;width:100%}
+    .nav-row{display:flex;align-items:stretch;gap:0.5rem;margin-bottom:1rem;flex-wrap:wrap}
+    .badge{display:inline-flex;align-items:center;gap:0.5rem;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:0.4rem 0.75rem;font-size:0.8rem;color:var(--muted)}
+    .nav-btn{display:inline-flex;align-items:center;padding:0.4rem 0.75rem;background:var(--card);border:1px solid var(--border);border-radius:6px;font-size:0.8rem;color:var(--muted);text-decoration:none;transition:border-color 0.2s,color 0.2s}
+    .nav-btn:hover{border-color:var(--accent);color:var(--accent)}
+    .nav-btn.active{color:var(--green);border-color:var(--green)}
+    h1{font-size:1.5rem;margin:0 0 0.25rem}
+    .sub{color:var(--muted);font-size:0.9rem;margin-bottom:1.5rem}
+    .block{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:1.25rem;margin-bottom:1rem}
+    .block h2{font-size:1rem;margin:0 0 0.75rem;color:var(--yellow)}
+    .block p{margin:0.5rem 0;font-size:0.9rem;color:var(--muted)}
+    .block code{background:var(--bg);padding:0.15rem 0.4rem;border-radius:4px;color:var(--accent);word-break:break-all}
+    a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+    .footer{color:var(--muted);font-size:0.8rem;margin-top:1.5rem}
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="nav-row">
+    <div class="badge"><span>◆</span> Monero P2Pool · RandomX</div>
+    <a href="#" data-port="9334" class="nav-btn">BTC</a>
+    <a href="#" data-port="9327" class="nav-btn">LTC</a>
+    <a href="#" data-port="7903" class="nav-btn">DASH</a>
+    <a href="#" data-port="9338" class="nav-btn">BCH</a>
+    <a href="#" data-port="5027" data-path="/dgb-sha256" class="nav-btn">DGB (sha256)</a>
+    <a href="#" data-port="5025" data-path="/dgb-scrypt" class="nav-btn">DGB (scrypt)</a>
+    <a href="/" class="nav-btn active">XMR</a>
+  </div>
+  <h1>Monero P2Pool</h1>
+  <p class="sub">XMR (RandomX) · CPU mining · Decentralized, 0% fee</p>
+  <div class="block">
+    <h2>XMRig / Miner configuration</h2>
+    <p><strong>POOL:</strong> <code id="pool">stratum+tcp://HOST:3333</code></p>
+    <p><strong>Command:</strong> <code>xmrig -o <span id="host">HOST</span>:3333</code></p>
+    <p style="font-size:0.85rem">RandomX CPU mining. Wallet set in P2Pool at startup. Min payout ~0.00027 XMR.</p>
+  </div>
+  <div class="block">
+    <h2>Requirements</h2>
+    <p>• <strong>monerod</strong> — synced, with <code>--zmq-pub tcp://127.0.0.1:18083</code></p>
+    <p>• <strong>p2pool</strong> — <a href="https://github.com/SChernykh/p2pool" target="_blank" rel="noopener">SChernykh/p2pool</a> (run: <code>./p2pool --host 127.0.0.1 --wallet YOUR_XMR_ADDRESS</code>)</p>
+    <p>• <strong>XMRig</strong> — <a href="https://github.com/xmrig/xmrig/releases" target="_blank" rel="noopener">xmrig</a></p>
+  </div>
+  <p><a href="https://p2pool.observer/" target="_blank" rel="noopener">Pool stats (p2pool.observer)</a> · <a href="https://p2pool.io/" target="_blank" rel="noopener">p2pool.io</a></p>
+  <p class="footer">Monero P2Pool by SChernykh · Not part of p2pool-cc</p>
+</div>
+<script>
+(function(){
+  var h = location.hostname || 'HOST';
+  document.getElementById('pool').textContent = 'stratum+tcp://' + h + ':3333';
+  document.getElementById('host').textContent = h;
+  var links = document.querySelectorAll('.nav-btn[data-port]');
+  for (var i = 0; i < links.length; i++) {
+    var port = links[i].getAttribute('data-port');
+    var path = links[i].getAttribute('data-path') || '/';
+    links[i].href = location.protocol + '//' + h + ':' + port + path;
+  }
+})();
+</script>
+</body>
+</html>

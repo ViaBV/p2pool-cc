@@ -1,0 +1,15 @@
+[Unit]
+Description=p2pool-cc Dash (Stratum 9358, Web 9464, P2P 9359)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/p2pool-cc
+Environment=P2POOL_MINING_LOG=/var/log/p2pool/mining-dash.log
+ExecStart=/opt/p2pool-cc/run-pool.sh dash
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

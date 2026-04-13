@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.14)
+project(p2pool-cc VERSION 0.1.0 LANGUAGES CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+# required for nlohmann/json with CMake 3.29+
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
+
+include(FetchContent)
+FetchContent_Declare(json
+  GIT_REPOSITORY https://github.com/nlohmann/json.git
+  GIT_TAG v3.11.2
+  GIT_SHALLOW TRUE
+)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(json)
+
+find_package(OpenSSL REQUIRED)
+find_package(CURL REQUIRED)
+find_package(Threads REQUIRED)
+
+add_executable(p2pool-cc
+    src/compat_diag.cpp
+    src/main.cpp
+    src/metrics_history.cpp
+    src/stratum_user.cpp
+    src/network_config.cpp
+    src/rpc_client.cpp
+    src/stratum_server.cpp
+    src/work.cpp
+    src/share_verify.cpp
+    src/crypto.cpp
+    src/web_ui.cpp
+    src/p2p_server.cpp
+    src/p2p_log.cpp
+    src/share_tracker.cpp
+    src/share_stratum.cpp
+    src/p2pool_share.cpp
+    src/recent_data.cpp
+    src/sha256_midstate.cpp
+    litecoin_scrypt/scrypt.c
+    external/x11hash/x11.c
+    external/x11hash/sha3/blake.c
+    external/x11hash/sha3/bmw.c
+    external/x11hash/sha3/groestl.c
+    external/x11hash/sha3/jh.c
+    external/x11hash/sha3/keccak.c
+    external/x11hash/sha3/skein.c
+    external/x11hash/sha3/luffa.c
+    external/x11hash/sha3/cubehash.c
+    external/x11hash/sha3/shavite.c
+    external/x11hash/sha3/simd.c
+    external/x11hash/sha3/echo.c
+    external/x11hash/sha3/aes_helper.c
+)
+
+target_include_directories(p2pool-cc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
+    ${OPENSSL_INCLUDE_DIR}
+    ${json_SOURCE_DIR}/single_include
+)
+
+target_link_libraries(p2pool-cc PRIVATE
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    CURL::libcurl
+    Threads::Threads
+)
+
+if(NOT WIN32)
+    add_executable(p2pool-p2p-probe tools/p2pool_p2p_probe.cpp)
+    target_link_libraries(p2pool-p2p-probe PRIVATE OpenSSL::Crypto)
+endif()
+if(WIN32)
+    target_link_libraries(p2pool-cc PRIVATE ws2_32)
+endif()
+
+target_compile_definitions(p2pool-cc PRIVATE
+    $<$<NOT:$<BOOL:${BUILD_SHARED_LIBS}>>:JSON_USE_IMPLICIT_CONVERSIONS=0>
+)

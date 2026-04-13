@@ -1,0 +1,15 @@
+[Unit]
+Description=p2pool-cc DigiByte (Stratum/Web 9354, P2P 9356)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/p2pool-cc
+Environment=P2POOL_MINING_LOG=/var/log/p2pool/mining-digibyte.log
+ExecStart=/opt/p2pool-cc/run-pool.sh digibyte
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

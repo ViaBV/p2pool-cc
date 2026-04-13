@@ -1,0 +1,38 @@
+# Минитесты Dash testnet + GPU (X11)
+
+Сеть --net dash_testnet: PREFIX/IDENTIFIER как в p2pool-dash dash_testnet.py, RPC 19998, stratum 17903, P2P 18999.
+
+## 1. dashd -testnet
+  dashd -testnet -daemon
+  dash-cli -testnet createwallet test || true
+  dash-cli -testnet getnewaddress   → подставить в config как address= (y...)
+
+  dash.conf (-testnet): server=1, rpcuser/rpcpassword, allowip=127.0.0.1
+
+## 2. Синхронизация (или regtest — см. ниже)
+  Пока нода качает тестнет, getblocktemplate может не отдаваться — дождаться IBD или height > 0.
+
+## 3. p2pool-cc
+  cp config/dash_testnet.conf.example config/dash_testnet.conf
+  # заполнить rpc_user, rpc_password, address=y...
+  ./run-pool.sh dash_testnet
+  # UI/stratum: http://127.0.0.1:17903/
+
+## 4. GPU-майнер (X11 / Dash)
+  Пример (зависит от майнера):
+  ./teamredminer -a x11 -o stratum+tcp://127.0.0.1:17903 -u yВАШ_АДРЕС_ТЕСТНЕТА -p x
+
+  Нужен майнер с алгоритмом x11 и протоколом Stratum v1, совместимым с mining.notify (coinb1/coinb2/merkle).
+
+## 5. Что реально проверяется СЕЙЧАС (до sharechain)
+  • Джобы идут с dashd testnet.
+  • submit: принимается только хэш, удовлетворяющий ПОЛНОМУ nbits шаблона → на testnet сложность ниже mainnet, но не «мгновенная»; для частых блоков удобнее dash -regtest + generate (нужна отдельная сеть dash_regtest в коде — пока нет).
+
+## 6. Regtest (опционально, быстрые блоки)
+  Сейчас в p2pool-cc нет профиля dash_regtest. Варианты:
+  • добавить NetConfig с rpcport=19898 и константами regtest (отдельный PREFIX/IDENTIFIER у p2pool для regtest обычно нет — только интеграционный тест submitblock);
+  • или временно снизить ожидания и тестировать только шаблон/Stratum на testnet без «найти блок за минуту».
+
+## 7. Ограничения
+  • COINBASEEXT из Python dash_testnet пока не встроен в coinbase — при странных отказах GBT сравнить с p2pool-dash.
+  • Полная sharechain (шары в P2P) — по чеклисту SHARECHAIN_STRATUM_CHECKLIST.txt.
