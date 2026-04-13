@@ -2,12 +2,15 @@
 #include "p2pool/network_config.hpp"
 #include "p2pool/p2p_log.hpp"
 #include "p2pool/share_tracker.hpp"
+#include "p2pool/p2pool_share.hpp"
 
 #include <sstream>
 #include <iostream>
 #include <iomanip>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
 
 #ifndef _WIN32
 #include <ifaddrs.h>
@@ -129,6 +132,78 @@ std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uin
     o << ",\"p2pool_share_type_version\":" << net.p2pool_share_type_version;
     o << ",\"p2pool_segwit_activation_version\":" << net.p2pool_segwit_activation_version;
     o << '}';
+    return o.str();
+}
+
+static void append_json_string_escaped(std::ostringstream& o, const std::string& s) {
+    o << '"';
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"':
+            o << "\\\"";
+            break;
+        case '\\':
+            o << "\\\\";
+            break;
+        case '\b':
+            o << "\\b";
+            break;
+        case '\f':
+            o << "\\f";
+            break;
+        case '\n':
+            o << "\\n";
+            break;
+        case '\r':
+            o << "\\r";
+            break;
+        case '\t':
+            o << "\\t";
+            break;
+        default:
+            if (c < 0x20u) {
+                o << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c) << std::dec
+                  << std::setfill('0');
+            } else
+                o << static_cast<char>(c);
+        }
+    }
+    o << '"';
+}
+
+std::string build_debug_payouts_json(const ShareTracker& tracker, const NetConfig& net, uint32_t chain_bits_compact,
+                                     int64_t subsidy_sats, uint8_t node_fee_pct, int pplns_window_shares) {
+    const int win = (pplns_window_shares > 0 && pplns_window_shares < 100000000) ? pplns_window_shares : 8640;
+    const auto best = tracker.best_share_hash();
+    const auto payouts_map =
+        get_current_payouts_coins(tracker, best, chain_bits_compact, subsidy_sats, &net, win);
+    const double total_d = sharechain_sum_bitcoin_difficulty_last_n(tracker, &net, best, win);
+    const double br = static_cast<double>(subsidy_sats) / 1e8;
+
+    std::vector<std::pair<std::string, double>> sorted(payouts_map.begin(), payouts_map.end());
+    std::sort(sorted.begin(), sorted.end(),
+              [](const std::pair<std::string, double>& a, const std::pair<std::string, double>& b) {
+                  return a.second > b.second;
+              });
+
+    std::ostringstream o;
+    o << std::setprecision(12);
+    o << "{\"pplns_window\":" << win;
+    o << ",\"total_difficulty\":";
+    if (std::isfinite(total_d))
+        o << total_d;
+    else
+        o << "null";
+    o << ",\"block_reward\":" << br;
+    o << ",\"node_fee_pct\":" << static_cast<int>(node_fee_pct);
+    o << ",\"payouts\":[";
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        if (i) o << ',';
+        o << "{\"address\":";
+        append_json_string_escaped(o, sorted[i].first);
+        o << ",\"amount\":" << sorted[i].second << '}';
+    }
+    o << "]}";
     return o.str();
 }
 

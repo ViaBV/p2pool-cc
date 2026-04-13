@@ -9,6 +9,7 @@
 #include <cstring>
 #include <algorithm>
 #include <iostream>
+#include <iomanip>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -177,6 +178,16 @@ void StratumServer::setJob(const StratumJob& job) {
         std::lock_guard<std::mutex> lock(job_mutex_);
         current_job_ = job;
         job_map_[job.job_id] = job;
+    }
+    if (stratumMsgEnabled()) {
+        std::cerr << "[STRATUM] setJob: job_id=" << job.job_id
+                  << " p2pool_context=" << (job.p2pool.has_value() ? "YES" : "NO");
+        if (job.p2pool.has_value()) {
+            std::cerr << " prev_share=" << uint256_to_hex(job.p2pool->previous_share_hash)
+                      << " absheight=" << job.p2pool->absheight << " share_bits=0x" << std::hex
+                      << job.p2pool->share_bits_compact << std::dec;
+        }
+        std::cerr << std::endl;
     }
     broadcastNotifyToSubscribers();
 }
@@ -389,7 +400,14 @@ std::string StratumServer::processRequest(int client_fd, const std::string& line
             std::string ntime = params[3].get<std::string>();
             std::string nonce = params[4].get<std::string>();
             if (stratumMsgEnabled()) {
-                std::cerr << "[STRATUM] Share received: fd=" << client_fd << " user=\"" << worker << "\" job_id=" << job_id
+                bool p2pool_ctx = false;
+                {
+                    std::lock_guard<std::mutex> lock(job_mutex_);
+                    auto ji = job_map_.find(job_id);
+                    p2pool_ctx = (ji != job_map_.end() && ji->second.p2pool.has_value());
+                }
+                std::cerr << "[STRATUM] Submit received: fd=" << client_fd << " user=\"" << worker << "\" job_id=" << job_id
+                          << " p2pool_context_found=" << (p2pool_ctx ? "YES" : "NO")
                           << " extranonce2_hex_len=" << extranonce2.size() << " ntime=" << ntime << " nonce=" << nonce
                           << std::endl;
             }

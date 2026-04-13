@@ -11,6 +11,10 @@ class ShareTracker;
 /** JSON for GET /debug/sharechain (local tracker + network id). */
 std::string build_debug_sharechain_json(const ShareTracker& tracker, const NetConfig& net);
 
+/** JSON for GET /debug/payouts (PPLNS window, Σ difficulty, subsidy, weighted payouts). */
+std::string build_debug_payouts_json(const ShareTracker& tracker, const NetConfig& net, uint32_t chain_bits_compact,
+                                     int64_t subsidy_sats, uint8_t node_fee_pct, int pplns_window_shares);
+
 /** JSON for GET /debug/config (static network parameters). */
 std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uint16_t stratum_port);
 

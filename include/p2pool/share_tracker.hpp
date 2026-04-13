@@ -1,5 +1,6 @@
 #pragma once
 
+#include "p2pool/network_config.hpp"
 #include "types.hpp"
 #include <vector>
 #include <map>
@@ -11,6 +12,21 @@
 #include <array>
 
 namespace p2pool {
+
+/** Строка выплаты при блоке (монеты). */
+struct PayoutInfo {
+    std::string address;
+    double amount_coins = 0.0;
+};
+
+/** Глобальные оценки по sharechain (как estimate_sharechain_miner_hashrates, дублирует поля для API ShareTracker). */
+struct MinerStats {
+    std::string address;
+    double hashrate_15m = 0.0;
+    double hashrate_1h = 0.0;
+    double hashrate_24h = 0.0;
+    uint64_t shares_count = 0;
+};
 
 /** Opaque stored share: wire format (type varint + contents varstr). */
 using StoredShare = std::vector<uint8_t>;
@@ -76,6 +92,15 @@ public:
 
     /** Last extracted metadata for a share (for debugging / UI). */
     bool get_meta(const uint256_t& share_hash, ShareChainMeta& out) const;
+
+    /**
+     * PPLNS-окно от best_share: веса как в get_current_payouts_coins (до min(height, pplns_window_shares, real_chain_length)).
+     */
+    std::vector<PayoutInfo> calculatePayouts(const NetConfig* net, uint32_t chain_bits_compact, int64_t subsidy_sats,
+                                               int pplns_window_shares = 8640) const;
+
+    /** Окна 15m / 1h / 24h по timestamp шар на sharechain (как estimate_sharechain_miner_hashrates). */
+    std::vector<MinerStats> getGlobalMinerStats(const NetConfig* net) const;
 
 private:
     /** Like chain_depth() but caller must hold mutex_. */

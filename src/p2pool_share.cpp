@@ -18,6 +18,7 @@
 #include <sstream>
 #include <vector>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <array>
@@ -49,6 +50,58 @@ static std::string hexEncode(const uint8_t* d, size_t n) {
         s += hx[d[i] & 0xf];
     }
     return s;
+}
+
+/** Same payout → hash160 chain as WorkBuilder::buildCoinbase (incl. BCH CashAddr and fallback). */
+static bool payout_pubkey_hash160_from_work_config(const NetConfig* net, const WorkConfig& wc,
+                                                   std::array<uint8_t, 20>& out) {
+    if (wc.payout_pubkey_hash_hex.size() == 40) {
+        auto h = hexDecode(wc.payout_pubkey_hash_hex);
+        if (h.size() != 20) return false;
+        memcpy(out.data(), h.data(), 20);
+        return true;
+    }
+    if (!net) return false;
+
+    std::string default_addr =
+        (net->name == "bitcoin")           ? "1MKK8VFFtxiGYqmKyMDpSuTXFmVFtGn6es"
+        : (net->name == "bitcoincash")   ? "1MKK8VFFtxiGYqmKyMDpSuTXFmVFtGn6es"
+        : (net->name == "digibyte")       ? "D7dBnL2sB5F2LhJvK3mN9pQrS4tU6vW8xY"
+        : (net->name == "dash_testnet")  ? ""
+        : (net->name == "dash")          ? "XrAGc59RY3eJEZuNzKnTbRiLW9dHNDvpLV"
+                                         : "LUzYCDVUyM7HkjF8AHBCZSCuMwSJFvuRwy";
+    std::string fallback_addr = wc.fallback_address.empty() ? default_addr : wc.fallback_address;
+    std::string primary_addr = wc.payout_address.empty() ? default_addr : wc.payout_address;
+
+    uint8_t addr_ver = net->address_version_p2pkh;
+    uint8_t p2sh_ver = net->address_version_p2sh;
+    const char* hrp = (net->name == "bitcoin") ? "bc"
+                     : (net->name == "bitcoincash") ? "bitcoincash"
+                     : (net->name == "digibyte")     ? "dgb"
+                     : (net->name == "dash" || net->name == "dash_testnet") ? "dash"
+                                                    : "ltc";
+
+    auto try_decode = [&](const std::string& s) -> std::optional<std::string> {
+        if (s.empty()) return std::nullopt;
+        auto dec = decode_address(s, addr_ver, hrp);
+        if (!dec && p2sh_ver != 0x00) dec = decode_address_p2sh(s, p2sh_ver);
+        if (!dec && net->name == "bitcoincash") dec = decode_address_cashaddr_p2pkh(s, "bitcoincash");
+        if (!dec && net->name == "bitcoincash") dec = decode_address_cashaddr_p2sh(s, "bitcoincash");
+        return dec;
+    };
+
+    std::optional<std::string> dec = try_decode(primary_addr);
+    if (!dec && primary_addr != fallback_addr) dec = try_decode(fallback_addr);
+    if (!dec) dec = decode_address_p2pkh(fallback_addr, addr_ver);
+
+    if (!dec || dec->size() != 20) return false;
+    memcpy(out.data(), dec->data(), 20);
+    return true;
+}
+
+static bool stratum_msg_env() {
+    const char* e = std::getenv("P2POOL_STRATUM_MSG");
+    return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
 }
 
 static void putLE32(std::vector<uint8_t>& o, uint32_t v) {
@@ -447,17 +500,9 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     const bool use_segwit_gentx = net->p2pool_segwit_activation_version > 0;
 
     std::array<uint8_t, 20> pubkey_hash{};
-    if (wc.payout_pubkey_hash_hex.size() == 40) {
-        auto h = hexDecode(wc.payout_pubkey_hash_hex);
-        if (h.size() != 20) return std::nullopt;
-        memcpy(pubkey_hash.data(), h.data(), 20);
-    } else if (!wc.payout_address.empty() && net) {
-        uint8_t addr_ver = net->address_version_p2pkh;
-        const char* hrp = (net->name == "bitcoin") ? "bc" : (net->name == "bitcoincash") ? "bitcoincash" : (net->name == "digibyte") ? "dgb" : (net->name == "dash" || net->name == "dash_testnet") ? "dash" : "ltc";
-        auto dec = decode_address(wc.payout_address, addr_ver, hrp);
-        if (!dec || dec->size() != 20) return std::nullopt;
-        memcpy(pubkey_hash.data(), dec->data(), 20);
-    } else {
+    if (!payout_pubkey_hash160_from_work_config(net, wc, pubkey_hash)) {
+        if (stratum_msg_env())
+            std::cerr << "[STRATUM] fetch_job_p2pool: could not decode payout (hex/address/CashAddr/fallback)\n";
         return std::nullopt;
     }
 
@@ -539,11 +584,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             BIGNUM* gap = BN_CTX_get(ctx);
             BN_sub(gap, bn_desired_w, total_w);
             BN_ULONG rem = BN_mod_word(gap, 65535u);
-            if (rem != 0) {
-                free_weights();
-                BN_CTX_end(ctx);
-                BN_CTX_free(ctx);
-                return std::nullopt;
+            if (rem != 0) BN_sub_word(gap, rem);
+            if (BN_is_zero(gap)) {
+                uint256_t parent;
+                if (!tracker.get_parent(cur, parent)) break;
+                cur = parent;
+                continue;
             }
             BIGNUM* gap_div = BN_CTX_get(ctx);
             BN_copy(gap_div, gap);
@@ -943,6 +989,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
 
     job.p2pool = std::move(pj);
 
+    if (stratum_msg_env()) {
+        std::cerr << "[STRATUM] Creating job: job_id=" << job.job_id << " p2pool_context={prev_share="
+                  << uint256_to_hex(prev_share_hash) << " absheight=" << absheight << " share_bits=0x" << std::hex
+                  << share_b << std::dec << " max_bits=0x" << std::hex << max_b << std::dec << "}" << std::endl;
+    }
+
     free_weights();
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
@@ -960,7 +1012,6 @@ static void pack_min_header(std::vector<uint8_t>& o, const BlockHeader& h) {
 std::optional<std::vector<uint8_t>> build_p2pool_share_wire(const NetConfig* net, const StratumJob& job,
                                                             const BlockHeader& header, const std::string& extranonce1_bin,
                                                             const std::string& extranonce2_hex) {
-    (void)net;
     if (!job.p2pool.has_value()) return std::nullopt;
     const P2PoolJobContext& pj = *job.p2pool;
     if (pj.share_type_version < 16) return std::nullopt;
@@ -1007,16 +1058,111 @@ std::optional<std::vector<uint8_t>> build_p2pool_share_wire(const NetConfig* net
     std::vector<uint8_t> out;
     putVarInt(out, pj.share_type_version);
     putVarStr(out, contents.data(), contents.size());
+    if (stratum_msg_env()) {
+        std::cerr << "[STRATUM] Share wire built: size=" << out.size() << " bytes";
+        if (net) {
+            auto hh = share_header_hash_from_wire(out.data(), out.size(), net->identifier.data(),
+                                                  net->p2pool_segwit_activation_version);
+            if (hh.size() == 32) {
+                std::string sh_hex;
+                for (int j = 31; j >= 0; --j) {
+                    char b[4];
+                    std::snprintf(b, sizeof(b), "%02x", hh[static_cast<size_t>(j)]);
+                    sh_hex += b;
+                }
+                std::cerr << " share_hash=" << sh_hex;
+            }
+        }
+        std::cerr << std::endl;
+    }
     return out;
+}
+
+static double share_compact_to_bitcoin_difficulty(uint32_t bits) {
+    const uint64_t exp = (static_cast<uint64_t>(bits) >> 24) & 0xffu;
+    const uint32_t mantissa = bits & 0xffffffu;
+    if (mantissa == 0) return 0.0;
+    const double target = static_cast<double>(mantissa) * std::ldexp(1.0, static_cast<int>(8 * (exp - 3)));
+    if (target <= 0.0) return 0.0;
+    const double diff1 = 65535.0 * std::ldexp(1.0, 208);
+    return diff1 / target;
 }
 
 /** Same bytes as kDonationScript in anonymous namespace (Python DONATION_SCRIPT) — для ключа остатка выплат. */
 static const uint8_t kDonationScriptGlobal[] = {
     0x41, 0x04, 0xff, 0xd0, 0x3d, 0xe4, 0x4a, 0x6e, 0x11, 0xb9, 0x91, 0x7f, 0x3a, 0x29, 0xf9, 0x44, 0x32, 0x83, 0xd9, 0x87, 0x1c, 0x9d, 0x74, 0x3e, 0xf3, 0x0d, 0x5e, 0xdc, 0xd3, 0x70, 0x94, 0xb6, 0x4d, 0x1b, 0x3d, 0x80, 0x90, 0x49, 0x6b, 0x53, 0x25, 0x67, 0x86, 0xbf, 0x5c, 0x82, 0x93, 0x2e, 0xc2, 0x3c, 0x3b, 0x74, 0xd9, 0xf0, 0x5a, 0x6f, 0x95, 0xa8, 0xb5, 0x52, 0x93, 0x52, 0x65, 0x66, 0x64, 0x4b, 0xac};
 
+/** Упрощённое распределение субсидии по Σ(diff·(65535−don)/65535), если точный BN-путь не дал результата. */
+static std::map<std::string, double> get_current_payouts_coins_simple(const ShareTracker& tracker,
+                                                                     const std::optional<uint256_t>& best_opt,
+                                                                     int64_t subsidy_sats, const NetConfig* net, int max_shares) {
+    std::map<std::string, double> out;
+    if (!net || !best_opt.has_value() || subsidy_sats <= 0 || max_shares <= 0) return out;
+    uint256_t cur = *best_opt;
+    std::map<std::string, double> acc;
+    double total_w = 0.0;
+    for (int i = 0; i < max_shares; ++i) {
+        if (uint256_all_zero(cur)) break;
+        StoredShare sw;
+        if (!tracker.get(cur, sw)) break;
+        uint32_t sbits = 0;
+        uint16_t don = 0;
+        std::array<uint8_t, 20> pk{};
+        if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
+                                                       net->p2pool_segwit_activation_version)) {
+            uint256_t p{};
+            if (!tracker.get_parent(cur, p)) break;
+            cur = p;
+            continue;
+        }
+        const double d = share_compact_to_bitcoin_difficulty(sbits);
+        const double w = d * static_cast<double>(65535u - don) / 65535.0;
+        const std::vector<uint8_t> scr = script_p2pkh20(pk);
+        const std::string addr = encode_payout_address_from_script(net, scr);
+        if (!addr.empty() && addr != "unknown") {
+            acc[addr] += w;
+            total_w += w;
+        }
+        uint256_t parent{};
+        if (!tracker.get_parent(cur, parent)) break;
+        cur = parent;
+    }
+    if (total_w <= 0.0) return out;
+    const double coin = static_cast<double>(subsidy_sats) / 1e8;
+    for (const auto& pr : acc) out[pr.first] = (pr.second / total_w) * coin;
+    return out;
+}
+
+double sharechain_sum_bitcoin_difficulty_last_n(const ShareTracker& tracker, const NetConfig* net,
+                                                const std::optional<uint256_t>& best_opt, int max_shares) {
+    if (!net || !best_opt.has_value() || max_shares <= 0) return 0.0;
+    uint256_t cur = *best_opt;
+    double sum = 0.0;
+    for (int i = 0; i < max_shares; ++i) {
+        if (uint256_all_zero(cur)) break;
+        StoredShare sw;
+        if (!tracker.get(cur, sw)) break;
+        uint32_t sbits = 0;
+        uint16_t don = 0;
+        std::array<uint8_t, 20> pk{};
+        if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
+                                                       net->p2pool_segwit_activation_version)) {
+            uint256_t p{};
+            if (!tracker.get_parent(cur, p)) break;
+            cur = p;
+            continue;
+        }
+        sum += share_compact_to_bitcoin_difficulty(sbits);
+        uint256_t parent{};
+        if (!tracker.get_parent(cur, parent)) break;
+        cur = parent;
+    }
+    return sum;
+}
+
 std::map<std::string, double> get_current_payouts_coins(const ShareTracker& tracker, const std::optional<uint256_t>& best_opt,
-                                                       uint32_t chain_bits_compact, int64_t subsidy_sats,
-                                                       const NetConfig* net) {
+                                                       uint32_t chain_bits_compact, int64_t subsidy_sats, const NetConfig* net,
+                                                       int max_shares_cap) {
     std::map<std::string, double> out;
     if (!net || !best_opt.has_value() || subsidy_sats <= 0 || chain_bits_compact == 0) return out;
 
@@ -1033,11 +1179,12 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     }
     if (height <= 0) return out;
 
-    const int max_shares = std::min(height, static_cast<int>(net->p2pool.real_chain_length));
+    const int rcl = static_cast<int>(net->p2pool.real_chain_length);
+    const int max_shares = (max_shares_cap >= 0) ? std::min(height, std::min(max_shares_cap, rcl)) : std::min(height, rcl);
     if (max_shares <= 0) return out;
 
     BN_CTX* ctx = BN_CTX_new();
-    if (!ctx) return out;
+    if (!ctx) return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
     BN_CTX_start(ctx);
     const P2PoolNetParams& pp = net->p2pool;
     const uint256_t block_target = target_from_compact(chain_bits_compact);
@@ -1065,10 +1212,10 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
         std::array<uint8_t, 20> pk{};
         if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
                                                        net->p2pool_segwit_activation_version)) {
-            free_weights();
-            BN_CTX_end(ctx);
-            BN_CTX_free(ctx);
-            return std::map<std::string, double>{};
+            uint256_t p{};
+            if (!tracker.get_parent(cur, p)) break;
+            cur = p;
+            continue;
         }
         uint256_t st = target_from_compact(sbits);
         BIGNUM* att = BN_CTX_get(ctx);
@@ -1087,11 +1234,12 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
             BIGNUM* gap = BN_CTX_get(ctx);
             BN_sub(gap, bn_desired_w, total_w);
             BN_ULONG rem = BN_mod_word(gap, 65535u);
-            if (rem != 0) {
-                free_weights();
-                BN_CTX_end(ctx);
-                BN_CTX_free(ctx);
-                return std::map<std::string, double>{};
+            if (rem != 0) BN_sub_word(gap, rem);
+            if (BN_is_zero(gap)) {
+                uint256_t parent{};
+                if (!tracker.get_parent(cur, parent)) break;
+                cur = parent;
+                continue;
             }
             BIGNUM* gap_div = BN_CTX_get(ctx);
             BN_copy(gap_div, gap);
@@ -1119,7 +1267,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
         free_weights();
         BN_CTX_end(ctx);
         BN_CTX_free(ctx);
-        return out;
+        return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
     }
 
     BIGNUM* bn_sub = BN_CTX_get(ctx);
@@ -1144,7 +1292,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
                 free_weights();
                 BN_CTX_end(ctx);
                 BN_CTX_free(ctx);
-                return std::map<std::string, double>{};
+                return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
             }
             sat = static_cast<int64_t>(BN_get_word(part));
         }
@@ -1160,16 +1308,6 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
     return out;
-}
-
-static double share_compact_to_bitcoin_difficulty(uint32_t bits) {
-    const uint64_t exp = (static_cast<uint64_t>(bits) >> 24) & 0xffu;
-    const uint32_t mantissa = bits & 0xffffffu;
-    if (mantissa == 0) return 0.0;
-    const double target = static_cast<double>(mantissa) * std::ldexp(1.0, static_cast<int>(8 * (exp - 3)));
-    if (target <= 0.0) return 0.0;
-    const double diff1 = 65535.0 * std::ldexp(1.0, 208);
-    return diff1 / target;
 }
 
 SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker& tracker,
@@ -1283,16 +1421,7 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
     if (!net || !best_opt.has_value()) return out;
 
     const uint256_t best = *best_opt;
-    int height = 0;
-    for (uint256_t w = best;;) {
-        if (uint256_is_zero(w)) break;
-        ++height;
-        uint256_t p{};
-        if (!tracker.get_parent(w, p)) break;
-        if (uint256_is_zero(p)) break;
-        w = p;
-    }
-    if (height < 5) return out;
+    if (uint256_is_zero(best)) return out;
 
     struct Sample {
         int64_t ts;
@@ -1306,13 +1435,23 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
     const int64_t cutoff = now - 86400 - 180;
     uint256_t cur = best;
     constexpr size_t kMaxWalk = 200000;
+    size_t walk_iters = 0;
+    size_t ts_missing_or_zero = 0;
+    size_t detail_logs = 0;
+    const char* ms_env = std::getenv("P2POOL_MINER_STATS");
+    const bool miner_stats_verbose =
+        ms_env && ms_env[0] == '1' && (ms_env[1] == '\0' || ms_env[1] == ' ');
     for (size_t iter = 0; iter < kMaxWalk; ++iter) {
+        ++walk_iters;
         StoredShare sw;
         if (!tracker.get(cur, sw)) break;
         uint32_t ts32 = 0;
-        (void)share_wire_extract_min_header_timestamp(sw.data(), sw.size(), &ts32);
-        const int64_t ts = static_cast<int64_t>(ts32);
-        if (ts < cutoff) break;
+        const bool have_ts = share_wire_extract_min_header_timestamp(sw.data(), sw.size(), &ts32);
+        const int64_t ts_raw = static_cast<int64_t>(ts32);
+        if (!have_ts || ts_raw <= 0) ++ts_missing_or_zero;
+        /** Не обрывать цепочку при ts=0 / ошибке разбора: иначе (0 < cutoff) и samples остаётся пустым. */
+        if (have_ts && ts_raw > 0 && ts_raw < cutoff) break;
+        const int64_t ts_effective = (have_ts && ts_raw > 0) ? ts_raw : now;
 
         ShareChainMeta meta{};
         (void)tracker.get_meta(cur, meta);
@@ -1327,8 +1466,14 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
                 const auto script = p2pkh_script_from_pk20(pk);
                 std::string addr = encode_payout_address_from_script(net, script);
                 const double ddiff = share_compact_to_bitcoin_difficulty(sbits);
-                if (ddiff > 0.0 && !addr.empty() && addr != "unknown")
-                    samples.push_back(Sample{ts, std::move(addr), ddiff});
+                if (ddiff > 0.0 && !addr.empty() && addr != "unknown") {
+                    if (miner_stats_verbose && detail_logs < 25) {
+                        std::cerr << "[MINER_STATS] Share iter=" << iter << " ts_raw=" << ts_raw << " have_ts=" << have_ts
+                                  << " addr=\"" << addr << "\" diff=" << ddiff << '\n';
+                        ++detail_logs;
+                    }
+                    samples.push_back(Sample{ts_effective, std::move(addr), ddiff});
+                }
             }
         }
 
@@ -1345,13 +1490,11 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
         cur = parent;
     }
 
-    if (const char* ms = std::getenv("P2POOL_MINER_STATS")) {
-        if (ms && ms[0] == '1' && (ms[1] == '\0' || ms[1] == ' ')) {
-            std::unordered_set<std::string> uniq;
-            for (const auto& s : samples) uniq.insert(s.addr);
-            std::cerr << "[MINER_STATS] Processing " << samples.size() << " shares from sharechain walk, found "
-                      << uniq.size() << " unique payout addresses (DOA excluded)\n";
-        }
+    if (miner_stats_verbose) {
+        std::unordered_set<std::string> uniq;
+        for (const auto& s : samples) uniq.insert(s.addr);
+        std::cerr << "[MINER_STATS] sharechain_walk_iters=" << walk_iters << " ts_missing_or_zero=" << ts_missing_or_zero
+                  << " samples=" << samples.size() << " unique_payout_addr=" << uniq.size() << " (DOA excluded)\n";
     }
 
     constexpr int64_t W15 = 900;
@@ -1396,6 +1539,12 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
     std::sort(out.begin(), out.end(), [](const SharechainMinerHashrateRow& a, const SharechainMinerHashrateRow& b) {
         return a.hashrate_24h_hs > b.hashrate_24h_hs;
     });
+    if (miner_stats_verbose) {
+        std::cerr << "[MINER_STATS] miner_rows_out=" << out.size() << '\n';
+        for (size_t i = 0; i < out.size() && i < 20; ++i) {
+            std::cerr << "[MINER_STATS]   " << out[i].address << ": hashrate_24h_hs=" << out[i].hashrate_24h_hs << '\n';
+        }
+    }
     return out;
 }
 

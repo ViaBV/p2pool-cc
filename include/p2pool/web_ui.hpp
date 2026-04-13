@@ -94,6 +94,8 @@ public:
     void setDebugSharechainJson(std::function<std::string()> getter);
     /** Optional: GET /debug/config — JSON параметров сети/портов. */
     void setDebugConfigJson(std::function<std::string()> getter);
+    /** Optional: GET /debug/payouts?pplns_window=8640 — JSON для сверки с эталонным Python p2pool. */
+    void setDebugPayoutsJson(std::function<std::string(int pplns_window_shares)> getter);
     void run();
     void stop();
     /** Handle one HTTP connection (for combined stratum+web listener). Caller closes fd after return. */
@@ -113,6 +115,7 @@ private:
     std::function<std::string()> get_peer_addresses_;
     std::function<std::string()> get_debug_sharechain_;
     std::function<std::string()> get_debug_config_;
+    std::function<std::string(int)> get_debug_payouts_;
     MetricsHistory* metrics_history_ = nullptr;
     std::atomic<bool> running_{true};
     std::atomic<int> listener_fd_{-1};

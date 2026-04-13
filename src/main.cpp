@@ -358,7 +358,7 @@ int main(int argc, char* argv[]) {
         s.pool_payout_address = work_config.payout_address;
         if (s.pool_payout_address.empty()) s.pool_payout_address = work_config.fallback_address;
         s.current_payouts = get_current_payouts_coins(share_tracker, share_tracker.best_share_hash(),
-                                                     stratum.getLastTemplateBitsCompact(), s.coinbase_value_sats, net);
+                                                     stratum.getLastTemplateBitsCompact(), s.coinbase_value_sats, net, 8640);
         {
             const auto gpool = estimate_sharechain_global_pool(share_tracker, share_tracker.best_share_hash(), net);
             s.sharechain_global_pool_hashrate_hs = gpool.pool_hashrate_hs;
@@ -366,6 +366,7 @@ int main(int argc, char* argv[]) {
             s.sharechain_global_doa_frac = gpool.doa_frac_of_pool;
         }
         s.miner_rows = stratum.getWorkerUiRows();
+        // Те же данные, что и ShareTracker::getGlobalMinerStats (внутри — estimate_sharechain_miner_hashrates).
         s.sharechain_miner_rows = estimate_sharechain_miner_hashrates(share_tracker, share_tracker.best_share_hash(), net);
         s.stratum_accepted_shares_total = stratum.getStratumAcceptedSharesTotal();
         s.stratum_rejected_shares_total = stratum.getStratumRejectedSharesTotal();
@@ -497,6 +498,10 @@ int main(int argc, char* argv[]) {
     });
     web.setPeerAddressesJson([&p2p]() { return p2p.peerAddressesSpaceSeparated(); });
     web.setDebugSharechainJson([&share_tracker, net]() { return build_debug_sharechain_json(share_tracker, *net); });
+    web.setDebugPayoutsJson([&share_tracker, net, &stratum](int pplns_window) {
+        return build_debug_payouts_json(share_tracker, *net, stratum.getLastTemplateBitsCompact(),
+                                        stratum.getLastCoinbaseValueSats(), 1, pplns_window);
+    });
     web.setDebugConfigJson([net, p2p_port, stratum_port]() { return build_debug_config_json(*net, p2p_port, stratum_port); });
 
     // Combined stratum+web listener on one port (like Python p2pool)

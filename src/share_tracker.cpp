@@ -1,5 +1,7 @@
 #include "p2pool/share_tracker.hpp"
+#include "p2pool/p2pool_share.hpp"
 #include "p2pool/crypto.hpp"
+#include <array>
 #include "p2pool/sha256_midstate.hpp"
 #include "p2pool/types.hpp"
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <algorithm>
 
 namespace p2pool {
 
@@ -96,14 +99,34 @@ static uint256_t checkMerkleLink(uint256_t tip, const std::vector<uint256_t>& br
     return tip;
 }
 
+/** VarStr payout address (share type ≥34) → 20-byte hash160 (P2PKH pubkey hash или P2SH script hash). */
+static bool decode_payout_varstr_to_pubhash20(const std::string& addr, std::array<uint8_t, 20>& out) {
+    std::optional<std::string> dec;
+    dec = decode_address_p2pkh(addr, 0x00);
+    if (!dec) dec = decode_address_p2sh(addr, 0x05);
+    if (!dec) dec = decode_address_cashaddr_p2pkh(addr, "bitcoincash");
+    if (!dec) dec = decode_address_cashaddr_p2sh(addr, "bitcoincash");
+    if (!dec) dec = decode_address(addr, 0x00, "bc");
+    if (!dec) dec = decode_address(addr, 0x30, "ltc");
+    if (!dec) dec = decode_address(addr, 0x1e, "dgb");
+    if (!dec) dec = decode_address_p2pkh(addr, 0x47);
+    if (!dec) dec = decode_address_p2pkh(addr, 0x30);
+    if (!dec) dec = decode_address_p2pkh(addr, 0x1e);
+    if (!dec) dec = decode_address_p2pkh(addr, 0x4c);
+    if (!dec || dec->size() != 20) return false;
+    memcpy(out.data(), dec->data(), 20);
+    return true;
+}
+
 static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwit_activation_version,
                                uint32_t& version, uint256_t& prev_block, uint32_t& timestamp, uint32_t& bits, uint32_t& nonce,
                                const uint8_t*& share_info_start, size_t& share_info_len,
                                std::vector<uint256_t>& ref_merkle_branch, uint64_t& last_txout_nonce,
                                uint8_t* hash_link_state, uint64_t& hash_link_length,
                                std::vector<uint256_t>& merkle_branch, bool& use_segwit_merkle,
-                               std::vector<uint256_t>& segwit_merkle_branch,
-                               ShareChainMeta* out_meta) {
+                               std::vector<uint256_t>& segwit_merkle_branch, ShareChainMeta* out_meta,
+                               uint32_t* out_gen_share_bits_compact = nullptr, uint16_t* out_share_data_donation = nullptr,
+                               std::array<uint8_t, 20>* out_share_data_pubkey_hash = nullptr) {
     const bool share_info_segwit =
         segwit_activation_version > 0 && static_cast<uint32_t>(share_type) >= segwit_activation_version;
     uint64_t u;
@@ -125,22 +148,34 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
     size_t coinbase_len = (size_t)u;
     if (r.left() < coinbase_len) return false;
     r.p += coinbase_len;
-    // Legacy share_data layout: nonce(4)+pubkey_hash(20)+subsidy(8)+donation(2)+stale(1)+desired_version(varint)
-    // Newer layout (v34+): nonce(32)+address(varstr)+subsidy(8)+donation(2)+stale(1)+desired_version(varint)
-    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
+    // Python share_data: nonce = pack.IntType(32) → всегда 4 байта (LE uint32).
+    // VERSION < 34: nonce(4) + pubkey_hash(20) + … ; VERSION ≥ 34: nonce(4) + address(varstr) + …
+    const size_t share_nonce_bytes = 4;
     if (r.left() < share_nonce_bytes) return false;
     r.p += share_nonce_bytes;
     if (share_type >= 34) {
         const uint8_t* addr_ptr = nullptr;
         size_t addr_len = 0;
         if (!readVarstr(r, addr_ptr, addr_len)) return false;
-        (void)addr_ptr;
-        (void)addr_len;
+        if (out_share_data_pubkey_hash) {
+            if (addr_len == 0) return false;
+            const std::string addr(reinterpret_cast<const char*>(addr_ptr), addr_len);
+            if (!decode_payout_varstr_to_pubhash20(addr, *out_share_data_pubkey_hash)) return false;
+        }
         if (r.left() < 8 + 2 + 1) return false;
+        if (out_share_data_donation) {
+            *out_share_data_donation =
+                static_cast<uint16_t>(r.p[8]) | (static_cast<uint16_t>(r.p[9]) << 8);
+        }
         if (out_meta) out_meta->stale_info = r.p[8 + 2];
         r.p += 8 + 2 + 1; /* subsidy, donation, stale_info */
     } else {
         if (r.left() < 20 + 8 + 2 + 1) return false;
+        if (out_share_data_pubkey_hash) memcpy(out_share_data_pubkey_hash->data(), r.p, 20);
+        if (out_share_data_donation) {
+            *out_share_data_donation =
+                static_cast<uint16_t>(r.p[20 + 8]) | (static_cast<uint16_t>(r.p[20 + 8 + 1]) << 8);
+        }
         if (out_meta) out_meta->stale_info = r.p[20 + 8 + 2];
         r.p += 20 + 8 + 2 + 1; /* pubkey_hash, subsidy, donation, stale_info */
     }
@@ -163,6 +198,7 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
     }
     if (!skip_new_tx_and_refs_if_legacy(r, share_type)) return false;
     if (r.left() < 4 + 4 + 4 + 4 + 16) return false;
+    if (out_gen_share_bits_compact) memcpy(out_gen_share_bits_compact, r.p + 4, 4);
     if (out_meta) {
         /* Python share_info: max_bits, bits, timestamp, absheight (4 each), abswork IntType(128) */
         memcpy(out_meta->abswork, r.p + 16, 16);
@@ -681,6 +717,7 @@ bool share_wire_extract_weights_for_generation(const uint8_t* wire, size_t wire_
                                                uint32_t* out_share_bits_compact, uint16_t* out_donation,
                                                std::array<uint8_t, 20>* out_pubkey_hash,
                                                uint32_t p2pool_segwit_activation_version) {
+    if (!out_share_bits_compact || !out_donation || !out_pubkey_hash) return false;
     ReadCursor r{wire, wire + wire_len};
     uint64_t type_val;
     if (!readVarint(r, type_val) || type_val > 255) return false;
@@ -688,62 +725,34 @@ bool share_wire_extract_weights_for_generation(const uint8_t* wire, size_t wire_
     size_t contents_len;
     if (!readVarstr(r, contents, contents_len) || contents_len < 32 + 12 + 8) return false;
     ReadCursor cr{contents, contents + contents_len};
-    uint8_t share_type = static_cast<uint8_t>(type_val);
-    const bool share_info_segwit =
-        p2pool_segwit_activation_version > 0 && static_cast<uint32_t>(share_type) >= p2pool_segwit_activation_version;
-    uint64_t u;
-    if (!readVarint(cr, u)) return false;
-    if (cr.left() < 32 + 12) return false;
-    cr.p += 32 + 12;
-    if (cr.left() < 32) return false;
-    cr.p += 32;
-    if (!readVarint(cr, u)) return false;
-    if (cr.left() < u) return false;
-    cr.p += static_cast<size_t>(u);
-    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
-    if (cr.left() < share_nonce_bytes) return false;
-    cr.p += share_nonce_bytes;
-    if (share_type >= 34) {
-        const uint8_t* addr_ptr = nullptr;
-        size_t addr_len = 0;
-        if (!readVarstr(cr, addr_ptr, addr_len)) return false;
-        if (addr_len == 0) return false;
-        std::string addr(reinterpret_cast<const char*>(addr_ptr), addr_len);
-        std::optional<std::string> dec;
-        // Prefer VTC address formats, then common legacy formats.
-        dec = decode_address_p2pkh(addr, 0x47);
-        if (!dec) dec = decode_address_p2sh(addr, 0x05);
-        if (!dec) dec = decode_address(addr, 0x47, "vtc");
-        if (!dec) dec = decode_address(addr, 0x00, "bc");
-        if (!dec) dec = decode_address(addr, 0x30, "ltc");
-        if (!dec) dec = decode_address(addr, 0x1e, "dgb");
-        if (!dec || dec->size() != 20) return false;
-        memcpy(out_pubkey_hash->data(), dec->data(), 20);
-        if (cr.left() < 8 + 2 + 1) return false;
-        cr.p += 8;
-    } else {
-        if (cr.left() < 20 + 8 + 2 + 1) return false;
-        memcpy(out_pubkey_hash->data(), cr.p, 20);
-        cr.p += 20 + 8;
+    uint32_t version, timestamp, bits, nonce;
+    uint256_t prev_block;
+    const uint8_t* share_info_start = nullptr;
+    size_t share_info_len = 0;
+    std::vector<uint256_t> ref_merkle_branch;
+    uint64_t last_txout_nonce = 0;
+    uint8_t hash_link_state[32]{};
+    uint64_t hash_link_length = 0;
+    std::vector<uint256_t> merkle_branch;
+    bool use_segwit_merkle = false;
+    std::vector<uint256_t> segwit_merkle_branch;
+    const char* ex = std::getenv("P2POOL_EXTRACT_LOG");
+    const bool extract_log = ex && ex[0] == '1' && (ex[1] == '\0' || ex[1] == ' ');
+    if (extract_log) {
+        std::cerr << "[EXTRACT] share_wire_extract_weights: outer_type=" << static_cast<int>(type_val)
+                  << " wire_len=" << wire_len << " contents_len=" << contents_len << '\n';
     }
-    uint16_t don = static_cast<uint16_t>(cr.p[0]) | (static_cast<uint16_t>(cr.p[1]) << 8);
-    *out_donation = don;
-    cr.p += 2 + 1;
-    if (!readVarint(cr, u)) return false;
-    if (share_info_segwit) {
-        if (!readVarint(cr, u)) return false;
-        if (u > (cr.left() / 32)) return false;
-        for (uint64_t i = 0; i < u; ++i) {
-            if (cr.left() < 32) return false;
-            cr.p += 32;
-        }
-        if (cr.left() < 32) return false;
-        cr.p += 32;
+    if (!parseShareContents(cr, static_cast<uint8_t>(type_val), p2pool_segwit_activation_version, version, prev_block,
+                            timestamp, bits, nonce, share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                            hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                            nullptr, out_share_bits_compact, out_donation, out_pubkey_hash)) {
+        if (extract_log) std::cerr << "[EXTRACT] parseShareContents failed (weights path)\n";
+        return false;
     }
-    if (!skip_new_tx_and_refs_if_legacy(cr, share_type)) return false;
-    if (cr.left() < 4 + 4) return false;
-    cr.p += 4;
-    memcpy(out_share_bits_compact, cr.p, 4);
+    if (extract_log) {
+        std::cerr << "[EXTRACT] ok gen_share_bits_compact=0x" << std::hex << *out_share_bits_compact << std::dec
+                  << " donation=" << *out_donation << '\n';
+    }
     return true;
 }
 
@@ -782,7 +791,7 @@ static bool parse_share_info_tx_and_max(ReadCursor& cr, uint8_t share_type, uint
     if (!readVarint(cr, u)) return false;
     if (cr.left() < (size_t)u) return false;
     cr.p += (size_t)u;
-    const size_t share_nonce_bytes = (share_type >= 34) ? 32 : 4;
+    const size_t share_nonce_bytes = 4;
     if (cr.left() < share_nonce_bytes) return false;
     cr.p += share_nonce_bytes;
     if (share_type >= 34) {
@@ -864,6 +873,42 @@ bool share_wire_extract_max_bits_compact(const uint8_t* wire, size_t wire_len, u
     if (!skip_min_header_in_contents(cr)) return false;
     return parse_share_info_tx_and_max(cr, (uint8_t)type_val, p2pool_segwit_activation_version, nullptr,
                                        out_max_bits_compact);
+}
+
+std::vector<PayoutInfo> ShareTracker::calculatePayouts(const NetConfig* net, uint32_t chain_bits_compact,
+                                                      int64_t subsidy_sats, int pplns_window_shares) const {
+    const auto m =
+        get_current_payouts_coins(*this, best_share_hash(), chain_bits_compact, subsidy_sats, net, pplns_window_shares);
+    std::vector<PayoutInfo> out;
+    out.reserve(m.size());
+    for (const auto& pr : m) out.push_back(PayoutInfo{pr.first, pr.second});
+    std::sort(out.begin(), out.end(),
+              [](const PayoutInfo& a, const PayoutInfo& b) { return a.amount_coins > b.amount_coins; });
+    return out;
+}
+
+std::vector<MinerStats> ShareTracker::getGlobalMinerStats(const NetConfig* net) const {
+    const auto rows = estimate_sharechain_miner_hashrates(*this, best_share_hash(), net);
+    if (const char* ms = std::getenv("P2POOL_MINER_STATS")) {
+        if (ms && ms[0] == '1' && (ms[1] == '\0' || ms[1] == ' ')) {
+            std::cerr << "[MINER_STATS] getGlobalMinerStats: rows=" << rows.size() << '\n';
+            for (const auto& r : rows) {
+                std::cerr << "[MINER_STATS]   " << r.address << ": hashrate_24h_hs=" << r.hashrate_24h_hs << '\n';
+            }
+        }
+    }
+    std::vector<MinerStats> out;
+    out.reserve(rows.size());
+    for (const auto& r : rows) {
+        MinerStats m;
+        m.address = r.address;
+        m.hashrate_15m = r.hashrate_15m_hs;
+        m.hashrate_1h = r.hashrate_1h_hs;
+        m.hashrate_24h = r.hashrate_24h_hs;
+        m.shares_count = r.shares_seen_24h;
+        out.push_back(std::move(m));
+    }
+    return out;
 }
 
 static std::string json_hex_array_sorted(std::vector<std::string> hexes) {

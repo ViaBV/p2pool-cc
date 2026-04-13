@@ -268,6 +268,11 @@ std::optional<StratumJob> WorkBuilder::fetchJob() {
         (net_->name == "bitcoin" || net_->name == "litecoin" || net_->name == "digibyte" || net_->name == "bitcoincash")) {
         auto j = fetch_job_p2pool(rpc_, net_, config_, *share_tracker_, &last_rpc_gbt_ms_);
         if (j) return j;
+        if (const char* e = std::getenv("P2POOL_STRATUM_MSG");
+            e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ')) {
+            std::cerr << "[STRATUM] fetch_job_p2pool failed — falling back to plain GBT job without p2pool context "
+                         "(mining.submit will not build share wire until p2pool job succeeds)\n";
+        }
     }
     auto rules = net_ ? net_->getblocktemplate_rules : std::vector<std::string>{"mweb", "segwit"};
     double rpc_ms = -1;

@@ -33,10 +33,19 @@ std::optional<std::vector<uint8_t>> build_p2pool_share_wire(const NetConfig* net
  * Ожидаемые выплаты при найденном блоке сейчас (как Python get_current_txouts / get_expected_payouts):
  * ключ — адрес/script label, значение — сумма в монетах (subsidy * weight // total_weight, остаток на donation script).
  */
+/**
+ * Ожидаемые выплаты при блоке сейчас (Python get_expected_payouts).
+ * @param max_shares_cap если >= 0 — верхняя граница числа шар от best (ещё ограничивается real_chain_length и высотой);
+ *                        если -1 — как раньше: min(высота, real_chain_length).
+ */
 std::map<std::string, double> get_current_payouts_coins(const ShareTracker& tracker,
                                                         const std::optional<uint256_t>& best_share_hash,
                                                         uint32_t chain_bits_compact, int64_t subsidy_sats,
-                                                        const NetConfig* net);
+                                                        const NetConfig* net, int max_shares_cap = -1);
+
+/** Сумма «bitcoin difficulty» по последним до N шарам (успешный extract bits); для /debug/payouts. */
+double sharechain_sum_bitcoin_difficulty_last_n(const ShareTracker& tracker, const NetConfig* net,
+                                                const std::optional<uint256_t>& best_opt, int max_shares);
 
 /** Как Python get_global_stats: оценка хешрейта всей sharechain (Σ diff·2³² / Δt), поправка на stale, DOA. */
 struct SharechainGlobalPoolEstimate {

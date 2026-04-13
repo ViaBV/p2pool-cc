@@ -25,6 +25,116 @@ namespace {
 constexpr size_t kMainPageRecentBlocks = 5;
 constexpr size_t kMainPageRecentShares = 10;
 
+static std::string httpWebRootPrefix();
+
+static void appendHtmlEscaped(std::ostringstream& o, const std::string& s) {
+    for (unsigned char c : s) {
+        switch (c) {
+        case '&':
+            o << "&amp;";
+            break;
+        case '<':
+            o << "&lt;";
+            break;
+        case '"':
+            o << "&quot;";
+            break;
+        default:
+            o << static_cast<char>(c);
+        }
+    }
+}
+
+static const char* kClassicTableCss() {
+    return ":root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff}"
+           "*{box-sizing:border-box}"
+           "body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);padding:1.5rem}"
+           "h1{font-size:1.1rem;margin:0 0 1rem}"
+           "table{width:100%;max-width:960px;border-collapse:collapse;font-size:0.9rem}"
+           "th,td{padding:0.5rem 0.75rem;border-bottom:1px solid var(--border);text-align:left}"
+           "th{color:var(--muted);font-weight:600}"
+           "td{font-variant-numeric:tabular-nums}"
+           ".hash{font-family:monospace;word-break:break-all;font-size:0.82rem}"
+           "a{color:var(--accent)}"
+           ".muted{color:var(--muted);font-size:0.85rem;margin-bottom:1rem}";
+}
+
+static std::string buildClassicPayoutsHtml(const WebUiStats& s) {
+    std::ostringstream o;
+    o << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+      << "<title>Payouts (classic)</title><style>" << kClassicTableCss() << "</style></head><body>"
+      << "<h1>Payouts if a block were found NOW</h1>"
+      << "<p class=\"muted\">ShareTracker / get_current_payouts_coins, PPLNS window 8640 (see /stats, /debug/payouts).</p>"
+      << "<table><thead><tr><th>Address</th><th>Amount (coins)</th></tr></thead><tbody>";
+    if (s.current_payouts.empty()) {
+        o << "<tr><td colspan=\"2\" class=\"muted\">No payout data (no best share, zero coinbase, or parse window empty).</td></tr>";
+    } else {
+        std::vector<std::pair<std::string, double>> rows(s.current_payouts.begin(), s.current_payouts.end());
+        std::sort(rows.begin(), rows.end(),
+                  [](const auto& a, const auto& b) { return a.second > b.second; });
+        o.setf(std::ios::fixed);
+        for (const auto& pr : rows) {
+            o << "<tr><td class=\"hash\">";
+            appendHtmlEscaped(o, pr.first);
+            o << "</td><td>" << std::setprecision(8) << pr.second << "</td></tr>";
+        }
+    }
+    o << "</tbody></table><p class=\"muted\"><a href=\"" << httpWebRootPrefix() << "/stats\">/stats</a> · <a href=\""
+      << httpWebRootPrefix() << "/debug/payouts\">/debug/payouts</a></p></body></html>";
+    return o.str();
+}
+
+static std::string formatHsShort(double hs) {
+    if (!std::isfinite(hs) || hs <= 0.0) return "—";
+    const char* u = "H/s";
+    double v = hs;
+    if (v >= 1e18) {
+        v /= 1e18;
+        u = "EH/s";
+    } else if (v >= 1e15) {
+        v /= 1e15;
+        u = "PH/s";
+    } else if (v >= 1e12) {
+        v /= 1e12;
+        u = "TH/s";
+    } else if (v >= 1e9) {
+        v /= 1e9;
+        u = "GH/s";
+    } else if (v >= 1e6) {
+        v /= 1e6;
+        u = "MH/s";
+    } else if (v >= 1e3) {
+        v /= 1e3;
+        u = "kH/s";
+    }
+    std::ostringstream o;
+    o.setf(std::ios::fixed);
+    o << std::setprecision(3) << v << ' ' << u;
+    return o.str();
+}
+
+static std::string buildClassicMinersHtml(const WebUiStats& s) {
+    std::ostringstream o;
+    o << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+      << "<title>Global miners (classic)</title><style>" << kClassicTableCss() << "</style></head><body>"
+      << "<h1>Global miners (sharechain)</h1>"
+      << "<p class=\"muted\">15m / 1h / 24h from ShareTracker timestamps (same as /stats sharechain_miner_rows).</p>"
+      << "<table><thead><tr><th>Address</th><th>15m</th><th>1h</th><th>24h</th><th>Shares 24h</th></tr></thead><tbody>";
+    if (s.sharechain_miner_rows.empty()) {
+        o << "<tr><td colspan=\"5\" class=\"muted\">No rows (short chain or no samples in 24h).</td></tr>";
+    } else {
+        for (const auto& r : s.sharechain_miner_rows) {
+            o << "<tr><td class=\"hash\">";
+            appendHtmlEscaped(o, r.address_short.empty() ? r.address : r.address_short);
+            o << "</td><td>" << formatHsShort(r.hashrate_15m_hs) << "</td><td>" << formatHsShort(r.hashrate_1h_hs)
+              << "</td><td>" << formatHsShort(r.hashrate_24h_hs) << "</td><td>" << r.shares_seen_24h << "</td></tr>";
+        }
+    }
+    o << "</tbody></table><p class=\"muted\"><a href=\"" << httpWebRootPrefix() << "/stats\">/stats</a> · <a href=\""
+      << httpWebRootPrefix() << "/debug/miners\">/debug/miners</a></p></body></html>";
+    return o.str();
+}
+
 /** Lightweight per-IP limiter for /stats to reduce clicker abuse. */
 static std::mutex g_stats_rl_mu;
 static std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> g_stats_rl;
@@ -324,6 +434,10 @@ void WebUi::setDebugConfigJson(std::function<std::string()> getter) {
     get_debug_config_ = std::move(getter);
 }
 
+void WebUi::setDebugPayoutsJson(std::function<std::string(int pplns_window_shares)> getter) {
+    get_debug_payouts_ = std::move(getter);
+}
+
 int64_t WebUi::parseGraphWindowSec(const std::string& query) {
     const char* wkey = "window=";
     size_t wp = query.find(wkey);
@@ -472,6 +586,7 @@ void WebUi::handleClient(int fd) {
     const bool want_debug_miners = (logical_path == "/debug/miners");
     const bool want_debug_sharechain = (logical_path == "/debug/sharechain");
     const bool want_debug_config = (logical_path == "/debug/config");
+    const bool want_debug_payouts = (logical_path == "/debug/payouts");
     const std::string remote_ip = clientIpForRateLimit(request, fd);
     bool want_recent = (pathname.find("/recent") != std::string::npos);
     bool want_json = (pathname.find("/stats") != std::string::npos && pathname.find("/recent") == std::string::npos);
@@ -487,6 +602,10 @@ void WebUi::handleClient(int fd) {
         logical_path == "/classic/graphs.html" || logical_path == "/static/classic/graphs.html";
     const bool want_classic_share =
         logical_path == "/classic/share.html" || logical_path == "/static/classic/share.html";
+    const bool want_classic_payouts =
+        logical_path == "/classic/payouts" || logical_path == "/static/classic/payouts";
+    const bool want_classic_miners =
+        logical_path == "/classic/miners" || logical_path == "/static/classic/miners";
     const bool want_classic_metrics =
         logical_path == "/classic/metrics.json" || logical_path == "/static/classic/metrics.json";
     std::string body;
@@ -536,6 +655,24 @@ void WebUi::handleClient(int fd) {
             }
         } else
             body = "{\"error\":\"debug_config_unavailable\"}";
+        content_type = "application/json";
+    } else if (want_debug_payouts) {
+        int win = 8640;
+        const char* key = "pplns_window=";
+        size_t p = query_string.find(key);
+        if (p != std::string::npos) {
+            p += std::strlen(key);
+            int v = std::atoi(query_string.c_str() + p);
+            if (v > 0 && v < 100000000) win = v;
+        }
+        if (get_debug_payouts_) {
+            try {
+                body = get_debug_payouts_(win);
+            } catch (...) {
+                body = "{\"error\":\"exception\"}";
+            }
+        } else
+            body = "{\"error\":\"debug_payouts_unavailable\"}";
         content_type = "application/json";
     } else if (want_share_json) {
         std::string hash_hex;
@@ -607,6 +744,25 @@ void WebUi::handleClient(int fd) {
                    "<p>classic share file missing (web/classic/share.html).</p></body></html>";
         }
         content_type = "text/html; charset=utf-8";
+    } else if (want_classic_payouts) {
+        WebUiStats st;
+        try {
+            st = get_stats_ ? get_stats_() : WebUiStats();
+        } catch (...) {
+            st = WebUiStats();
+        }
+        body = buildClassicPayoutsHtml(st);
+        content_type = "text/html; charset=utf-8";
+    } else if (want_classic_miners) {
+        WebUiStats st;
+        try {
+            st = get_stats_ ? get_stats_() : WebUiStats();
+        } catch (...) {
+            st = WebUiStats();
+        }
+        std::cerr << "[WEB] /classic/miners: sharechain_miner_rows=" << st.sharechain_miner_rows.size() << std::endl;
+        body = buildClassicMinersHtml(st);
+        content_type = "text/html; charset=utf-8";
     } else if (want_classic_metrics) {
         int64_t win = parseGraphWindowSec(query_string);
         if (metrics_history_) body = metrics_history_->toJson(win);
@@ -675,7 +831,7 @@ void WebUi::handleClient(int fd) {
     }
     int status = (want_qr && body == "Not Found") ? 404
         : ((want_json || want_share_json || want_web_explorer || want_stats_json_compat || want_peer_addresses ||
-            want_debug_miners) &&
+            want_debug_miners || want_debug_payouts) &&
                    body.find("\"rate_limited\"") != std::string::npos
                ? 429
                : (want_web_explorer && body == "{\"error\":\"not_found\"}") ? 404
@@ -683,8 +839,8 @@ void WebUi::handleClient(int fd) {
     std::ostringstream out;
     out << "HTTP/1.0 " << status << (status == 404 ? " Not Found" : " OK") << "\r\n"
         << "Content-Type: " << content_type << "\r\n";
-    if (want_classic_index || want_classic_graphs || want_classic_share || want_web_explorer || want_stats_json_compat ||
-        want_peer_addresses || want_debug_miners)
+    if (want_classic_index || want_classic_graphs || want_classic_share || want_classic_payouts || want_classic_miners ||
+        want_web_explorer || want_stats_json_compat || want_peer_addresses || want_debug_miners || want_debug_payouts)
         out << "Cache-Control: no-store\r\n";
     out << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
