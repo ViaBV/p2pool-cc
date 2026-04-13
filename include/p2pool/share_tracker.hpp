@@ -78,6 +78,9 @@ public:
     bool get_meta(const uint256_t& share_hash, ShareChainMeta& out) const;
 
 private:
+    /** Like chain_depth() but caller must hold mutex_. */
+    size_t chain_depth_unlocked_(const uint256_t& share_hash) const;
+
     const uint8_t* identifier_;
     uint32_t segwit_activation_version_{};
     mutable std::mutex mutex_;

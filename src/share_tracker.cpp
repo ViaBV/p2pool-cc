@@ -7,10 +7,13 @@
 #include <cstring>
 #include <iostream>
 #include <set>
+#include <sstream>
+#include <iomanip>
 #include <string>
+#include <vector>
+#include <cstdlib>
 
 namespace p2pool {
-
 
 struct ReadCursor {
     const uint8_t* p;
@@ -44,6 +47,38 @@ static bool readVarstr(ReadCursor& r, const uint8_t*& start, size_t& len) {
     len = (size_t)n;
     r.p += len;
     return true;
+}
+
+static bool tracker_diag_enabled() {
+    const char* e = std::getenv("P2POOL_TRACKER_DIAG");
+    return e && e[0] == '1';
+}
+
+/** jtoomim data.py BaseShare.get_dynamic_types: new_transaction_hashes + transaction_hash_refs only if VERSION < 34;
+ *  then far_share_hash (256-bit LE int; all-zero = None) for all versions. */
+static bool skip_new_tx_and_refs_if_legacy(ReadCursor& r, uint8_t share_type) {
+    uint64_t u;
+    if (share_type < 34) {
+        if (!readVarint(r, u)) return false;
+        if (u > (r.left() / 32)) return false;
+        r.p += static_cast<size_t>(u) * 32;
+        if (!readVarint(r, u)) return false;
+        for (uint64_t i = 0; i < u * 2; ++i) {
+            uint64_t v;
+            if (!readVarint(r, v)) return false;
+        }
+    }
+    if (r.left() < 32) return false;
+    r.p += 32;
+    return true;
+}
+
+static std::string abswork16_hex_lower(const uint8_t w[16]) {
+    std::ostringstream o;
+    o << std::hex << std::setfill('0');
+    for (int i = 0; i < 16; ++i)
+        o << std::setw(2) << static_cast<unsigned>(w[i]);
+    return o.str();
 }
 
 static uint256_t checkMerkleLink(uint256_t tip, const std::vector<uint256_t>& branch, size_t index) {
@@ -126,16 +161,7 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
     } else {
         use_segwit_merkle = false;
     }
-    if (!readVarint(r, u)) return false;
-    if (u > (r.left() / 32)) return false;
-    r.p += static_cast<size_t>(u) * 32;
-    if (!readVarint(r, u)) return false;
-    for (uint64_t i = 0; i < u * 2; ++i) {
-        uint64_t v;
-        if (!readVarint(r, v)) return false;
-    }
-    if (r.left() < 32) return false;
-    r.p += 32;
+    if (!skip_new_tx_and_refs_if_legacy(r, share_type)) return false;
     if (r.left() < 4 + 4 + 4 + 4 + 16) return false;
     if (out_meta) {
         memcpy(out_meta->abswork, r.p + 12, 16);
@@ -460,35 +486,84 @@ ShareTracker::ShareTracker(const uint8_t* identifier, uint32_t segwit_activation
     : identifier_(identifier), segwit_activation_version_(segwit_activation_version) {}
 
 bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
-    ShareChainMeta meta;
+    uint64_t wire_share_type = 0;
+    {
+        ReadCursor wr{wire, wire + wire_len};
+        (void)readVarint(wr, wire_share_type);
+    }
+    ShareChainMeta meta{};
     const bool meta_ok = share_wire_parse_meta(wire, wire_len, meta, segwit_activation_version_);
     auto hash_bytes = share_header_hash_from_wire(wire, wire_len, identifier_, segwit_activation_version_);
-    if (hash_bytes.empty()) {
-        // Compatibility fallback for newer share types that this parser doesn't fully decode yet.
+    const bool used_wire_hash_fallback = hash_bytes.empty();
+    if (used_wire_hash_fallback) {
         // Keep the raw share in storage (keyed by wire hash) so P2P ingestion/history continues.
         uint256_t raw = sha256d(wire, wire_len);
         hash_bytes.assign(raw.data(), raw.data() + 32);
     }
     uint256_t key;
     memcpy(key.data(), hash_bytes.data(), 32);
-    const std::string share_hash_hex = uint256_to_hex(key);
-    std::cout << "[DIAG] Tracker::add called: share_hash=" << share_hash_hex << std::endl;
-    StoredShare val(wire, wire + wire_len);
-    std::lock_guard<std::mutex> lock(mutex_);
-    by_hash_[key] = std::move(val);
-    if (meta_ok) {
-        meta_[key] = meta;
-        parent_share_[key] = meta.previous_share_hash;
-        if (meta.has_abswork) {
-            if (!best_share_hash_.has_value() || cmp_abswork16(meta.abswork, best_abswork_) > 0) {
-                memcpy(best_abswork_, meta.abswork, 16);
-                best_share_hash_ = key;
+
+    std::optional<uint256_t> old_best;
+    std::optional<uint256_t> new_best;
+    size_t depth_key = 0;
+    bool parent_missing = false;
+    bool best_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        old_best = best_share_hash_;
+        by_hash_[key] = StoredShare(wire, wire + wire_len);
+        if (meta_ok) {
+            meta_[key] = meta;
+            parent_share_[key] = meta.previous_share_hash;
+            if (meta.has_abswork) {
+                if (!best_share_hash_.has_value() || cmp_abswork16(meta.abswork, best_abswork_) > 0) {
+                    memcpy(best_abswork_, meta.abswork, 16);
+                    best_share_hash_ = key;
+                }
             }
         }
+        new_best = best_share_hash_;
+        best_changed = (old_best != new_best);
+        depth_key = chain_depth_unlocked_(key);
+        if (meta_ok)
+            parent_missing =
+                !uint256_is_zero(meta.previous_share_hash) && (by_hash_.find(meta.previous_share_hash) == by_hash_.end());
     }
-    const bool added = true;
-    std::cout << "[DIAG] Tracker::add result: " << (added ? "SUCCESS" : "FAIL") << std::endl;
-    return added;
+
+    if (tracker_diag_enabled()) {
+        std::cerr << "[TRACKER] Adding share: hash=" << uint256_to_hex(key) << " prev="
+                  << (meta_ok ? uint256_to_hex(meta.previous_share_hash) : std::string("n/a")) << " height=" << depth_key
+                  << " wire_share_type=" << wire_share_type << " meta_ok=" << (meta_ok ? 1 : 0)
+                  << " has_abswork=" << ((meta_ok && meta.has_abswork) ? 1 : 0)
+                  << " wire_hash_fallback=" << (used_wire_hash_fallback ? 1 : 0) << '\n';
+        const std::string tw = (meta_ok && meta.has_abswork) ? abswork16_hex_lower(meta.abswork) : std::string("n/a");
+        std::cerr << "[TRACKER] Share added to chain: depth=" << depth_key << " total_work=" << tw << '\n';
+        if (parent_missing)
+            std::cerr << "[TRACKER] Orphan warning: parent " << uint256_to_hex(meta.previous_share_hash) << " not in tracker for share "
+                      << uint256_to_hex(key) << '\n';
+        if (best_changed)
+            std::cerr << "[TRACKER] Best share updated: old=" << (old_best ? uint256_to_hex(*old_best) : std::string("None")) << " new="
+                      << (new_best ? uint256_to_hex(*new_best) : std::string("None")) << '\n';
+        if (new_best.has_value()) {
+            std::vector<std::string> chain_hex;
+            uint256_t cur = *new_best;
+            for (int i = 0; i < 10; ++i) {
+                chain_hex.push_back(uint256_to_hex(cur));
+                uint256_t parent{};
+                if (!get_parent(cur, parent) || uint256_is_zero(parent)) break;
+                cur = parent;
+            }
+            std::ostringstream ch;
+            ch << "[TRACKER] Chain from best: count=" << chain_hex.size() << ", hashes=[";
+            for (size_t i = 0; i < chain_hex.size(); ++i) {
+                if (i) ch << ',';
+                ch << chain_hex[i];
+            }
+            ch << "]\n";
+            std::cerr << ch.str();
+        }
+    }
+    return true;
 }
 
 static bool uint256_from_bytes(const uint8_t* p, uint256_t& out) {
@@ -562,8 +637,7 @@ bool ShareTracker::get_parent(const uint256_t& share_hash, uint256_t& out_parent
     return true;
 }
 
-size_t ShareTracker::chain_depth(const uint256_t& share_hash) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+size_t ShareTracker::chain_depth_unlocked_(const uint256_t& share_hash) const {
     size_t depth = 0;
     uint256_t cur = share_hash;
     constexpr size_t kMaxWalk = 500000;
@@ -584,6 +658,11 @@ size_t ShareTracker::chain_depth(const uint256_t& share_hash) const {
         if (depth > kMaxWalk) break;
     }
     return depth;
+}
+
+size_t ShareTracker::chain_depth(const uint256_t& share_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return chain_depth_unlocked_(share_hash);
 }
 
 bool ShareTracker::is_doa(const uint256_t& share_hash) const {
@@ -664,16 +743,7 @@ bool share_wire_extract_weights_for_generation(const uint8_t* wire, size_t wire_
         if (cr.left() < 32) return false;
         cr.p += 32;
     }
-    if (!readVarint(cr, u)) return false;
-    if (u > (cr.left() / 32)) return false;
-    cr.p += static_cast<size_t>(u) * 32;
-    if (!readVarint(cr, u)) return false;
-    for (uint64_t i = 0; i < u * 2; ++i) {
-        uint64_t v;
-        if (!readVarint(cr, v)) return false;
-    }
-    if (cr.left() < 32) return false;
-    cr.p += 32;
+    if (!skip_new_tx_and_refs_if_legacy(cr, share_type)) return false;
     if (cr.left() < 4 + 4) return false;
     cr.p += 4;
     memcpy(out_share_bits_compact, cr.p, 4);
@@ -735,26 +805,30 @@ static bool parse_share_info_tx_and_max(ReadCursor& cr, uint8_t share_type, uint
         if (cr.left() < u * 32 + 32) return false;
         cr.p += u * 32 + 32;
     }
-    if (!readVarint(cr, u)) return false;
-    if (u > (cr.left() / 32)) return false;
-    if (out_new_hashes) {
-        out_new_hashes->clear();
-        out_new_hashes->reserve((size_t)u);
-        for (uint64_t i = 0; i < u; ++i) {
-            if (cr.left() < 32) return false;
-            uint256_t h;
-            memcpy(h.data(), cr.p, 32);
-            out_new_hashes->push_back(h);
-            cr.p += 32;
+    if (share_type < 34) {
+        if (!readVarint(cr, u)) return false;
+        if (u > (cr.left() / 32)) return false;
+        if (out_new_hashes) {
+            out_new_hashes->clear();
+            out_new_hashes->reserve((size_t)u);
+            for (uint64_t i = 0; i < u; ++i) {
+                if (cr.left() < 32) return false;
+                uint256_t h;
+                memcpy(h.data(), cr.p, 32);
+                out_new_hashes->push_back(h);
+                cr.p += 32;
+            }
+        } else {
+            if (cr.left() < (size_t)u * 32) return false;
+            cr.p += (size_t)u * 32;
         }
-    } else {
-        if (cr.left() < (size_t)u * 32) return false;
-        cr.p += (size_t)u * 32;
-    }
-    if (!readVarint(cr, u)) return false;
-    for (uint64_t i = 0; i < u * 2; ++i) {
-        uint64_t v;
-        if (!readVarint(cr, v)) return false;
+        if (!readVarint(cr, u)) return false;
+        for (uint64_t i = 0; i < u * 2; ++i) {
+            uint64_t v;
+            if (!readVarint(cr, v)) return false;
+        }
+    } else if (out_new_hashes) {
+        out_new_hashes->clear();
     }
     if (cr.left() < 32) return false;
     cr.p += 32;
