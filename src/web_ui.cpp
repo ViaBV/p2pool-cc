@@ -883,7 +883,7 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       << ":root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922}"
       << "*{box-sizing:border-box}"
       << "body{margin:0;font-family:'JetBrains Mono','Fira Code',monospace;background:var(--bg);color:var(--text);min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:2rem}"
-      << ".container{max-width:880px;width:100%}"
+      << ".container{max-width:1020px;width:100%}"
       << ".nav-row{display:flex;align-items:stretch;gap:0.5rem;margin-bottom:1rem;flex-wrap:wrap}"
       << ".badge{display:inline-flex;align-items:center;gap:0.5rem;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:0.4rem 0.75rem;font-size:0.8rem;color:var(--muted)}"
       << ".nav-btn{display:inline-flex;align-items:center;padding:0.4rem 0.75rem;background:var(--card);border:1px solid var(--border);border-radius:6px;font-size:0.8rem;color:var(--muted);text-decoration:none;transition:border-color 0.2s,color 0.2s}"
