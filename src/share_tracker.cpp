@@ -644,6 +644,10 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
         if (meta_ok) {
             meta_[key] = meta;
             parent_share_[key] = meta.previous_share_hash;
+            if (!uint256_is_zero(meta.previous_share_hash)) {
+                ++parent_ref_total_;
+                if (by_hash_.find(meta.previous_share_hash) == by_hash_.end()) ++parent_ref_missing_;
+            }
             if (meta.has_abswork) {
                 if (!best_share_hash_.has_value() || cmp_abswork16(meta.abswork, best_abswork_) > 0) {
                     memcpy(best_abswork_, meta.abswork, 16);
@@ -654,6 +658,16 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
         new_best = best_share_hash_;
         best_changed = (old_best != new_best);
         depth_key = chain_depth_unlocked_(key);
+        if (new_best.has_value()) {
+            const size_t best_depth_now = chain_depth_unlocked_(*new_best);
+            const auto now = std::chrono::steady_clock::now();
+            best_depth_history_.push_back({now, best_depth_now});
+            while (best_depth_history_.size() > 512) best_depth_history_.pop_front();
+            while (!best_depth_history_.empty() &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - best_depth_history_.front().first).count() > 1800) {
+                best_depth_history_.pop_front();
+            }
+        }
         if (meta_ok)
             parent_missing =
                 !uint256_is_zero(meta.previous_share_hash) && (by_hash_.find(meta.previous_share_hash) == by_hash_.end());
@@ -829,6 +843,29 @@ bool ShareTracker::is_doa(const uint256_t& share_hash) const {
     auto it = meta_.find(share_hash);
     if (it == meta_.end()) return false;
     return it->second.stale_info == 254;
+}
+
+double ShareTracker::getOrphanRatio() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (parent_ref_total_ == 0) return 0.0;
+    return static_cast<double>(parent_ref_missing_) / static_cast<double>(parent_ref_total_);
+}
+
+size_t ShareTracker::getBestDepth() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!best_share_hash_.has_value()) return 0;
+    return chain_depth_unlocked_(*best_share_hash_);
+}
+
+double ShareTracker::getDepthGrowthRate() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (best_depth_history_.size() < 2) return 0.0;
+    const auto& first = best_depth_history_.front();
+    const auto& last = best_depth_history_.back();
+    const double dt = std::chrono::duration<double>(last.first - first.first).count();
+    if (!(dt > 0.0)) return 0.0;
+    const double dd = static_cast<double>(last.second) - static_cast<double>(first.second);
+    return dd / dt;
 }
 
 bool ShareTracker::get_meta(const uint256_t& share_hash, ShareChainMeta& out) const {

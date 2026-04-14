@@ -569,6 +569,9 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
                 if (incoming) peer_fds_in_.insert(fd); else peer_fds_out_.insert(fd);
                 const std::string disp = peer_display_label(incoming, peer_addr, peer_port, port_);
                 if (!disp.empty()) peer_addr_by_fd_[fd] = disp;
+                peer_score_by_fd_[fd] = 0;
+                peer_empty_reply_streak_by_fd_[fd] = 0;
+                peer_ban_until_by_fd_.erase(fd);
             }
             std::cout << "P2P: peer added (" << (incoming ? "in" : "out") << ") ver=" << ver << " "
                       << peer_display_label(incoming, peer_addr, peer_port, port_) << std::endl;
@@ -625,6 +628,7 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
             }
             if (!sendPacket(fd, "sharereq", req.data(), req.size())) break;
             backfillBestChain(1024, 64, 256);
+            processScheduledRequests(10, 3, 128);
             // Python p2pool sends addrme so the network knows our listen port; without it many peers close after sharereply.
             if (!sendAddrMe(fd, port_)) break;
             if (!sendPing(fd)) break;
@@ -787,6 +791,25 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
                 uint64_t result = readVarint();
                 uint64_t n = (result == 0) ? readVarint() : 0;
                 std::cout << "P2P: sharereply result=" << result << " n=" << n << std::endl;
+                if (result == 0 && n > 0)
+                    backfill_requests_success_.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(peers_mutex_);
+                    if (result == 0 && n > 0) {
+                        peer_score_by_fd_[fd] += 2;
+                        peer_empty_reply_streak_by_fd_[fd] = 0;
+                        peer_ban_until_by_fd_.erase(fd);
+                    } else {
+                        peer_score_by_fd_[fd] -= 1;
+                        const int streak = ++peer_empty_reply_streak_by_fd_[fd];
+                        if (streak >= 5) {
+                            peer_ban_until_by_fd_[fd] = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+                            peer_empty_reply_streak_by_fd_[fd] = 0;
+                            std::cerr << "[PEER] Temporary backoff: fd=" << fd
+                                      << " empty_sharereply_streak reached; ban=120s\n";
+                        }
+                    }
+                }
                 ingestPackedShareList(payload.data(), payload.size(), pos, n, fd);
             }
         } else if (cmd == "shares" && tracker_) {
@@ -818,6 +841,9 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
         peer_fds_out_.erase(fd);
         peer_addr_by_fd_.erase(fd);
         peer_sub_version_by_fd_.erase(fd);
+        peer_score_by_fd_.erase(fd);
+        peer_empty_reply_streak_by_fd_.erase(fd);
+        peer_ban_until_by_fd_.erase(fd);
     }
     p2pool_close_socket(fd);
 }
@@ -1027,16 +1053,17 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
     if (n > 0 && p2pool_p2p_peer_diag_enabled() && fd >= 0)
         std::cerr << "[P2P] Received shares from " << (peer_plain.empty() ? "?" : peer_plain) << ", count=" << n << '\n';
     size_t added = 0;
-    std::set<uint256_t> best_lineage;
+    std::map<uint256_t, int> best_lineage_dist;
     if (tracker_) {
         auto best = tracker_->best_share_hash();
         if (best.has_value()) {
             uint256_t cur = *best;
-            best_lineage.insert(cur);
+            best_lineage_dist[cur] = 0;
             for (size_t i = 0; i < 1024; ++i) {
                 uint256_t p{};
                 if (!tracker_->get_parent(cur, p) || uint256_is_zero(p)) break;
-                if (!best_lineage.insert(p).second) break;
+                if (best_lineage_dist.find(p) != best_lineage_dist.end()) break;
+                best_lineage_dist[p] = static_cast<int>(i) + 1;
                 cur = p;
             }
         }
@@ -1044,7 +1071,7 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
     struct InboundPackedShare {
         uint64_t type_val = 0;
         std::vector<uint8_t> wire;
-        int priority = 1;  // 0 = closer to current best lineage
+        int distance = 1000000;  // lower is better
     };
     std::vector<InboundPackedShare> inbound_items;
     inbound_items.reserve(static_cast<size_t>(n));
@@ -1106,19 +1133,21 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         item.wire = std::move(wire);
         ShareChainMeta pm_pre{};
         if (share_wire_parse_meta(item.wire.data(), item.wire.size(), pm_pre, net_->p2pool_segwit_activation_version) &&
-            !uint256_is_zero(pm_pre.previous_share_hash) &&
-            best_lineage.find(pm_pre.previous_share_hash) != best_lineage.end()) {
-            item.priority = 0;
+            !uint256_is_zero(pm_pre.previous_share_hash)) {
+            auto it = best_lineage_dist.find(pm_pre.previous_share_hash);
+            if (it != best_lineage_dist.end()) item.distance = it->second + 1;
         }
         inbound_items.push_back(std::move(item));
     }
     std::stable_sort(inbound_items.begin(), inbound_items.end(),
-                     [](const InboundPackedShare& a, const InboundPackedShare& b) { return a.priority < b.priority; });
+                     [](const InboundPackedShare& a, const InboundPackedShare& b) { return a.distance < b.distance; });
     if (!inbound_items.empty()) {
-        size_t prioritized = 0;
-        for (const auto& it : inbound_items) if (it.priority == 0) ++prioritized;
-        if (prioritized > 0) {
-            std::cerr << "[P2P] Prioritized inbound shares for best lineage: " << prioritized << "/" << inbound_items.size() << '\n';
+        size_t best_lineage_count = 0;
+        for (const auto& it : inbound_items) if (it.distance < 1000000) ++best_lineage_count;
+        const size_t orphan_count = inbound_items.size() - best_lineage_count;
+        if (best_lineage_count > 0) {
+            std::cerr << "[INGEST] Buffer size: " << inbound_items.size() << ", best-lineage: " << best_lineage_count
+                      << ", orphan: " << orphan_count << '\n';
         }
     }
     for (const auto& inbound : inbound_items) {
@@ -1199,7 +1228,7 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         if (pm_ok && !prev_all_zero && !parent_known) {
             std::cerr << "[TRACKER] Parent missing: hash=" << uint256_hex_be(pm.previous_share_hash)
                       << ", requesting from peers\n";
-            requestShare(pm.previous_share_hash, 128);
+            enqueueShareRequest(pm.previous_share_hash, 1);
         }
         std::cout << "[DIAG] P2P_IN path: calling tracker->add for received share" << std::endl;
         const bool was_requested = [this, &key]() {
@@ -1410,8 +1439,19 @@ void P2pServer::requestShare(const uint256_t& share_hash, uint64_t parents) {
         auto it = recent_share_requests_.find(share_hash);
         if (it != recent_share_requests_.end() && (now - it->second) < std::chrono::seconds(15)) return;
         recent_share_requests_[share_hash] = now;
-        fds.assign(peer_fds_.begin(), peer_fds_.end());
+        for (int pfd : peer_fds_) {
+            auto bi = peer_ban_until_by_fd_.find(pfd);
+            if (bi != peer_ban_until_by_fd_.end() && now < bi->second) continue;
+            fds.push_back(pfd);
+        }
+        std::stable_sort(fds.begin(), fds.end(), [this](int a, int b) {
+            const int sa = (peer_score_by_fd_.count(a) ? peer_score_by_fd_.at(a) : 0);
+            const int sb = (peer_score_by_fd_.count(b) ? peer_score_by_fd_.at(b) : 0);
+            return sa > sb;
+        });
     }
+    if (!fds.empty())
+        backfill_requests_sent_.fetch_add(1, std::memory_order_relaxed);
     std::cerr << "[P2P] Requesting share from peers: hash=" << uint256_hex_be(share_hash) << " peers=" << fds.size()
               << " parents=" << parents << '\n';
     for (int fd : fds) {
@@ -1427,6 +1467,93 @@ void P2pServer::requestShare(const uint256_t& share_hash, uint64_t parents) {
     }
 }
 
+P2pServer::SchedulerStats P2pServer::getSchedulerStats() const {
+    SchedulerStats s{};
+    {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        s.queue_depth = static_cast<uint64_t>(request_queue_.size());
+        s.pending_requests = static_cast<uint64_t>(request_pending_.size());
+    }
+    s.backfill_sent = backfill_requests_sent_.load(std::memory_order_relaxed);
+    s.backfill_success = backfill_requests_success_.load(std::memory_order_relaxed);
+    return s;
+}
+
+P2pServer::PeerScoreHistogram P2pServer::getPeerScoreHistogram() const {
+    PeerScoreHistogram h{};
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    for (int fd : peer_fds_) {
+        ++h.total;
+        auto bi = peer_ban_until_by_fd_.find(fd);
+        if (bi == peer_ban_until_by_fd_.end() || now >= bi->second) ++h.active;
+        const int raw = (peer_score_by_fd_.count(fd) ? peer_score_by_fd_.at(fd) : 0);
+        const int quality = std::max(0, std::min(100, 50 + raw * 10));
+        if (quality < 25) ++h.buckets[0];
+        else if (quality < 50) ++h.buckets[1];
+        else if (quality < 75) ++h.buckets[2];
+        else ++h.buckets[3];
+    }
+    return h;
+}
+
+void P2pServer::enqueueShareRequest(const uint256_t& hash, int priority) {
+    if (uint256_is_zero(hash)) return;
+    if (priority < 0) priority = 0;
+    if (priority > 2) priority = 2;
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    if (request_pending_.find(hash) != request_pending_.end()) return;
+    ShareRequest r;
+    r.share_hash = hash;
+    r.priority = priority;
+    r.created = std::chrono::steady_clock::now();
+    r.retry_count = 0;
+    r.seq = ++request_seq_;
+    request_queue_.push(r);
+    request_pending_.insert(hash);
+    std::cerr << "[SCHEDULER] Enqueued: hash=" << uint256_hex_be(hash) << ", priority=" << priority
+              << ", queue_size=" << request_queue_.size() << '\n';
+}
+
+std::vector<uint256_t> P2pServer::schedulerNextBatch(int max_count, int max_per_peer) {
+    std::vector<uint256_t> out;
+    if (max_count <= 0 || max_per_peer <= 0) return out;
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    peer_request_counts_.clear();
+    for (int fd : peer_fds_) peer_request_counts_[fd] = 0;
+    const int peer_cap = static_cast<int>(peer_fds_.empty() ? 0 : peer_fds_.size() * max_per_peer);
+    const int limit = std::min(max_count, peer_cap);
+    while (!request_queue_.empty() && static_cast<int>(out.size()) < limit) {
+        ShareRequest r = request_queue_.top();
+        request_queue_.pop();
+        out.push_back(r.share_hash);
+    }
+    return out;
+}
+
+void P2pServer::schedulerMarkComplete(const uint256_t& hash) {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    request_pending_.erase(hash);
+}
+
+void P2pServer::schedulerMarkFailed(const uint256_t& hash) {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    request_pending_.erase(hash);
+}
+
+void P2pServer::processScheduledRequests(int max_count, int max_per_peer, uint64_t parents) {
+    const auto batch = schedulerNextBatch(max_count, max_per_peer);
+    for (const auto& h : batch) {
+        requestShare(h, parents);
+        schedulerMarkComplete(h);
+    }
+    if (!batch.empty()) {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        std::cerr << "[SCHEDULER] Batch sent: count=" << batch.size()
+                  << ", pending=" << request_pending_.size() << '\n';
+    }
+}
+
 void P2pServer::backfillBestChain(size_t max_depth, size_t max_requests, uint64_t parents) {
     if (!tracker_) return;
     const auto best = tracker_->best_share_hash();
@@ -1436,9 +1563,10 @@ void P2pServer::backfillBestChain(size_t max_depth, size_t max_requests, uint64_
     const auto missing = tracker_->collect_missing_parents_from_best(max_depth, max_requests);
     size_t requested = 0;
     for (const auto& h : missing) {
-        requestShare(h, parents);
+        enqueueShareRequest(h, 0);
         ++requested;
     }
+    processScheduledRequests(10, 3, parents);
     std::cerr << "[BACKFILL] Backfill complete: depth_scan=" << max_depth << " requested=" << requested << '\n';
 }
 
@@ -1535,6 +1663,7 @@ void P2pServer::pingLoop() {
             backfillBestChain(1024, 64, 256);
             last_backfill = now;
         }
+        processScheduledRequests(10, 3, 128);
         std::vector<int> fds;
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);

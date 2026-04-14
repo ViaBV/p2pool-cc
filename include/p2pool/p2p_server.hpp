@@ -13,6 +13,8 @@
 #include <map>
 #include <chrono>
 #include <unordered_map>
+#include <queue>
+#include <array>
 
 namespace p2pool {
 
@@ -21,6 +23,17 @@ class ShareTracker;
 /** p2pool P2P wire: prefix 8, command 12, length 4 LE, checksum 4, payload. */
 class P2pServer {
 public:
+    struct SchedulerStats {
+        uint64_t queue_depth = 0;
+        uint64_t pending_requests = 0;
+        uint64_t backfill_sent = 0;
+        uint64_t backfill_success = 0;
+    };
+    struct PeerScoreHistogram {
+        uint32_t total = 0;
+        uint32_t active = 0;
+        std::array<uint32_t, 4> buckets{{0, 0, 0, 0}};  // 0-25, 25-50, 50-75, 75-100
+    };
     /** listen_port: 0 = use net->p2p_port (иначе override, напр. LTC 9339 при BCH на 9338). */
     explicit P2pServer(const NetConfig* net, ShareTracker* tracker = nullptr, uint16_t listen_port = 0);
     ~P2pServer();
@@ -43,6 +56,8 @@ public:
     void broadcastShares(const std::vector<std::vector<uint8_t>>& wires);
     /** Request missing share (and its recent parents) from connected peers. */
     void requestShare(const uint256_t& share_hash, uint64_t parents = 128);
+    SchedulerStats getSchedulerStats() const;
+    PeerScoreHistogram getPeerScoreHistogram() const;
 
 private:
     void acceptLoop();
@@ -62,6 +77,24 @@ private:
                        const std::vector<std::vector<uint8_t>>* shares = nullptr);
     /** Parse n packed shares (share_type wire each) from payload[pos..]. */
     void ingestPackedShareList(const uint8_t* payload, size_t len, size_t& pos, uint64_t n, int source_fd);
+    struct ShareRequest {
+        uint256_t share_hash{};
+        int priority = 2;  // 0=best-lineage, 1=orphan-parent, 2=bulk
+        std::chrono::steady_clock::time_point created{};
+        int retry_count = 0;
+        uint64_t seq = 0;
+    };
+    struct ShareRequestCompare {
+        bool operator()(const ShareRequest& a, const ShareRequest& b) const {
+            if (a.priority != b.priority) return a.priority > b.priority;
+            return a.seq > b.seq;
+        }
+    };
+    void enqueueShareRequest(const uint256_t& hash, int priority);
+    std::vector<uint256_t> schedulerNextBatch(int max_count, int max_per_peer);
+    void schedulerMarkComplete(const uint256_t& hash);
+    void schedulerMarkFailed(const uint256_t& hash);
+    void processScheduledRequests(int max_count = 10, int max_per_peer = 3, uint64_t parents = 128);
     void backfillBestChain(size_t max_depth = 512, size_t max_requests = 64, uint64_t parents = 256);
     bool parseVersion(const std::vector<uint8_t>& payload, uint32_t& version_out, uint64_t& nonce_out, std::string& sub_version_out, uint256_t* best_share_hash_out);
     void outboundLoop(const std::vector<std::pair<std::string, uint16_t>>& bootstrap_peers);
@@ -91,6 +124,15 @@ private:
     std::set<uint256_t> remote_tx_hashes_;
     std::map<std::string, std::chrono::steady_clock::time_point> recent_connect_back_;
     std::map<uint256_t, std::chrono::steady_clock::time_point> recent_share_requests_;
+    std::priority_queue<ShareRequest, std::vector<ShareRequest>, ShareRequestCompare> request_queue_;
+    std::set<uint256_t> request_pending_;
+    std::unordered_map<int, int> peer_request_counts_;
+    uint64_t request_seq_{0};
+    std::unordered_map<int, int> peer_score_by_fd_;
+    std::unordered_map<int, int> peer_empty_reply_streak_by_fd_;
+    std::unordered_map<int, std::chrono::steady_clock::time_point> peer_ban_until_by_fd_;
+    std::atomic<uint64_t> backfill_requests_sent_{0};
+    std::atomic<uint64_t> backfill_requests_success_{0};
 };
 
 } // namespace p2pool

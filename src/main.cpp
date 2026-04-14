@@ -29,6 +29,8 @@
 #include <iomanip>
 #include <cctype>
 #include <unordered_map>
+#include <fstream>
+#include <cmath>
 
 using namespace p2pool;
 
@@ -55,6 +57,67 @@ static void printUsage(const char* prog) {
     std::cerr << "  Env: P2POOL_P2P_PEER_DIAG=1  Per-peer [P2P] connect / handshake / share send lines\n";
     std::cerr << "  Env: P2POOL_VALIDATE_PYTHON=1  [VALIDATE] blocks for peers detected as Python p2pool\n";
     std::cerr << "  Env: P2POOL_WIRE_COMPARE=1  Compare last local broadcast share vs inbound Python wire (hex diff)\n";
+}
+
+static std::string shareSnapshotPath() {
+    const char* e = std::getenv("P2POOL_SHARE_SNAPSHOT_FILE");
+    if (!e || !*e) return {};
+    return std::string(e);
+}
+
+static int shareSnapshotIntervalSec() {
+    const char* e = std::getenv("P2POOL_SHARE_SNAPSHOT_INTERVAL_SEC");
+    if (!e || !*e) return 300;
+    const int v = std::atoi(e);
+    return (v < 30) ? 30 : v;
+}
+
+static double maxRssMbLimit() {
+    const char* e = std::getenv("P2POOL_MAX_RSS_MB");
+    if (!e || !*e) return 0.0;
+    const double v = std::atof(e);
+    return (std::isfinite(v) && v > 64.0) ? v : 0.0;
+}
+
+static bool writeShareSnapshot(const std::string& path, const ShareTracker& tracker) {
+    if (path.empty()) return false;
+    const auto snap = tracker.snapshot();
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    const char magic[8] = {'P', '2', 'S', 'N', 'A', 'P', '1', '\0'};
+    f.write(magic, sizeof(magic));
+    const uint32_t n = static_cast<uint32_t>(std::min<size_t>(snap.size(), 2000000));
+    f.write(reinterpret_cast<const char*>(&n), sizeof(n));
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& wire = snap[i].second;
+        const uint32_t len = static_cast<uint32_t>(wire.size());
+        f.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        if (len) f.write(reinterpret_cast<const char*>(wire.data()), len);
+    }
+    return static_cast<bool>(f);
+}
+
+static size_t readShareSnapshot(const std::string& path, ShareTracker& tracker) {
+    if (path.empty()) return 0;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 0;
+    char magic[8]{};
+    f.read(magic, sizeof(magic));
+    if (!f || std::memcmp(magic, "P2SNAP1\0", sizeof(magic)) != 0) return 0;
+    uint32_t n = 0;
+    f.read(reinterpret_cast<char*>(&n), sizeof(n));
+    if (!f) return 0;
+    size_t loaded = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t len = 0;
+        f.read(reinterpret_cast<char*>(&len), sizeof(len));
+        if (!f || len == 0 || len > (1u << 20)) break;
+        std::vector<uint8_t> wire(len);
+        f.read(reinterpret_cast<char*>(wire.data()), len);
+        if (!f) break;
+        if (tracker.add(wire)) ++loaded;
+    }
+    return loaded;
 }
 
 int main(int argc, char* argv[]) {
@@ -179,6 +242,11 @@ int main(int argc, char* argv[]) {
     MetricsHistory metrics_history;
 
     ShareTracker share_tracker(net->identifier.data(), net->p2pool_segwit_activation_version);
+    const std::string share_snapshot_file = shareSnapshotPath();
+    if (!share_snapshot_file.empty()) {
+        const size_t loaded = readShareSnapshot(share_snapshot_file, share_tracker);
+        std::cerr << "[SNAPSHOT] loaded shares=" << loaded << " from " << share_snapshot_file << '\n';
+    }
     work_builder.setShareTracker(&share_tracker);
     P2pServer p2p(net, &share_tracker, p2p_port);
     std::mutex share_wire_cache_mutex;
@@ -383,6 +451,29 @@ int main(int argc, char* argv[]) {
         s.p2p_peers = p2p.peerCount();
         s.p2p_peers_in = p2p.peerCountIn();
         s.p2p_peers_out = p2p.peerCountOut();
+        {
+            const auto sch = p2p.getSchedulerStats();
+            s.scheduler_queue_depth = sch.queue_depth;
+            s.scheduler_pending_requests = sch.pending_requests;
+            s.scheduler_backfill_sent = sch.backfill_sent;
+            s.scheduler_backfill_success = sch.backfill_success;
+            const auto ph = p2p.getPeerScoreHistogram();
+            s.peers_active = ph.active;
+            s.peer_score_0_25 = ph.buckets[0];
+            s.peer_score_25_50 = ph.buckets[1];
+            s.peer_score_50_75 = ph.buckets[2];
+            s.peer_score_75_100 = ph.buckets[3];
+        }
+        s.sharechain_orphan_ratio = share_tracker.getOrphanRatio();
+        s.sharechain_best_depth = static_cast<uint64_t>(share_tracker.getBestDepth());
+        s.sharechain_depth_growth_rate = share_tracker.getDepthGrowthRate();
+        std::cerr << "[OBSERVE] queue_depth=" << s.scheduler_queue_depth
+                  << " pending=" << s.scheduler_pending_requests
+                  << " backfill_sent=" << s.scheduler_backfill_sent
+                  << " success=" << s.scheduler_backfill_success << '\n';
+        std::cerr << "[OBSERVE] orphan_ratio=" << s.sharechain_orphan_ratio
+                  << " best_depth=" << s.sharechain_best_depth
+                  << " growth=" << s.sharechain_depth_growth_rate << "/s\n";
         s.uptime_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
         s.daemon_synced = daemon_synced_cache.load();
         {
@@ -643,6 +734,9 @@ int main(int argc, char* argv[]) {
 
     std::atomic<bool> stop{false};
     std::thread poll_thread([&]() {
+        auto last_snapshot_write = std::chrono::steady_clock::now();
+        const int snap_every_sec = shareSnapshotIntervalSec();
+        const double rss_limit_mb = maxRssMbLimit();
         while (!stop) {
             std::this_thread::sleep_for(std::chrono::seconds(15));
             const auto t0 = std::chrono::steady_clock::now();
@@ -658,10 +752,25 @@ int main(int argc, char* argv[]) {
             sample.p2p_total = p2p.peerCount();
             sample.stratum_authorized = stratum.authorizedSessionCount();
             metrics_history.record(sample);
+            if (rss_limit_mb > 0.0 && sample.rss_mb > rss_limit_mb) {
+                std::cerr << "[GUARD] RSS limit exceeded: rss_mb=" << sample.rss_mb
+                          << " limit_mb=" << rss_limit_mb << ". Exiting for clean restart.\n";
+                std::quick_exit(2);
+            }
             if (j) {
                 stratum.setJob(*j);
                 { std::lock_guard<std::mutex> lock(job_mutex); job_id_cached = j->job_id; }
                 block_height = static_cast<int>(strtol(j->job_id.c_str(), nullptr, 16));
+            }
+            if (!share_snapshot_file.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::seconds>(now - last_snapshot_write).count() >= snap_every_sec) {
+                    if (writeShareSnapshot(share_snapshot_file, share_tracker)) {
+                        std::cerr << "[SNAPSHOT] saved shares=" << share_tracker.size()
+                                  << " to " << share_snapshot_file << '\n';
+                    }
+                    last_snapshot_write = now;
+                }
             }
         }
     });

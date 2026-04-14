@@ -587,15 +587,28 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
             double target = vardiff_target_interval_sec_;
             if (ema > 0.0) {
                 double old_d = d;
-                if (ema < target * 0.45)
-                    d = std::min(d * 1.4, vardiff_max_diff_);
-                else if (ema > target * 2.5)
-                    d = std::max(d * 0.65, vardiff_min_diff_);
+                const double ratio = (target > 0.0) ? (ema / target) : 1.0;
+                const uint64_t a = st.accepted_submit_count;
+                const uint64_t r = st.rejected_submit_count;
+                const double rej_frac = (a + r > 0) ? (static_cast<double>(r) / static_cast<double>(a + r)) : 0.0;
+                const double up_threshold = 0.65 - std::min(0.20, rej_frac * 0.30);
+                const double down_threshold = 1.70 + std::min(0.80, rej_frac * 1.10);
+                const double max_step = (rej_frac > 0.25) ? 0.12 : 0.18;
+                if (ratio < up_threshold) {
+                    const double sev = std::min(1.0, (up_threshold - ratio) / std::max(0.05, up_threshold));
+                    const double step = std::min(max_step, 0.06 + sev * 0.20);
+                    d = std::min(d * (1.0 + step), vardiff_max_diff_);
+                } else if (ratio > down_threshold) {
+                    const double sev = std::min(1.0, (ratio - down_threshold) / std::max(0.10, down_threshold));
+                    const double step = std::min(max_step, 0.06 + sev * 0.20);
+                    d = std::max(d * (1.0 - step), vardiff_min_diff_);
+                }
                 if (std::abs(old_d - d) > 1e-9 * std::max(1.0, old_d)) {
-                    const char* reason = (ema < target * 0.45) ? "shares_too_fast" : "shares_too_slow";
+                    const char* reason = (ratio < 1.0) ? "shares_too_fast" : "shares_too_slow";
                     std::cout << "[VARDIAG] Recalculating difficulty: old=" << old_d
                               << ", new=" << d << ", reason=" << reason
-                              << ", ema_interval=" << ema << "s, target_interval=" << target << "s" << std::endl;
+                              << ", ema_interval=" << ema << "s, target_interval=" << target
+                              << "s, ratio=" << ratio << ", rej_frac=" << rej_frac << std::endl;
                     new_d = d;
                 }
             }

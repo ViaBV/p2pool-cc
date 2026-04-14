@@ -75,6 +75,18 @@ struct WebUiStats {
     /** Stratum: принято/отклонено submit с запуска процесса (для сетей без записи в P2P sharechain в UI). */
     uint64_t stratum_accepted_shares_total = 0;
     uint64_t stratum_rejected_shares_total = 0;
+    uint64_t scheduler_queue_depth = 0;
+    uint64_t scheduler_pending_requests = 0;
+    uint64_t scheduler_backfill_sent = 0;
+    uint64_t scheduler_backfill_success = 0;
+    uint32_t peers_active = 0;
+    uint32_t peer_score_0_25 = 0;
+    uint32_t peer_score_25_50 = 0;
+    uint32_t peer_score_50_75 = 0;
+    uint32_t peer_score_75_100 = 0;
+    double sharechain_orphan_ratio = 0.0;
+    uint64_t sharechain_best_depth = 0;
+    double sharechain_depth_growth_rate = 0.0;
 };
 
 class WebUi {

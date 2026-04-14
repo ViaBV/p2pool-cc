@@ -10,6 +10,8 @@
 #include <optional>
 #include <utility>
 #include <array>
+#include <deque>
+#include <chrono>
 
 namespace p2pool {
 
@@ -92,6 +94,9 @@ public:
 
     /** True if stale_info indicates dead-on-arrival (Python: 254). */
     bool is_doa(const uint256_t& share_hash) const;
+    double getOrphanRatio() const;
+    size_t getBestDepth() const;
+    double getDepthGrowthRate() const;
 
     /** Last extracted metadata for a share (for debugging / UI). */
     bool get_meta(const uint256_t& share_hash, ShareChainMeta& out) const;
@@ -117,6 +122,9 @@ private:
     std::map<uint256_t, ShareChainMeta> meta_;
     std::optional<uint256_t> best_share_hash_;
     uint8_t best_abswork_[16]{};
+    uint64_t parent_ref_total_{0};
+    uint64_t parent_ref_missing_{0};
+    std::deque<std::pair<std::chrono::steady_clock::time_point, size_t>> best_depth_history_;
 };
 
 /**

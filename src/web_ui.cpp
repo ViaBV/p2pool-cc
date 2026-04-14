@@ -180,6 +180,18 @@ static bool allowStatsRequestForIp(const std::string& ip) {
     return true;
 }
 
+static size_t maxHttpRequestBytes() {
+    static size_t v = []() -> size_t {
+        const char* e = std::getenv("P2POOL_HTTP_MAX_REQ_BYTES");
+        if (!e || !*e) return 32768;
+        const long long x = std::atoll(e);
+        if (x < 4096) return 4096;
+        if (x > (1ll << 20)) return (1u << 20);
+        return static_cast<size_t>(x);
+    }();
+    return v;
+}
+
 /** Префикс URL блока в обозревателе (совпадает с p2pool-ссылками на блоки). */
 static std::string explorerBlockPrefix(const std::string& net) {
     if (net == "bitcoin") return "https://mempool.space/block/";
@@ -512,7 +524,7 @@ void WebUi::handleClient(int fd) {
     std::string request(buf);
     // For menu links we need full HTTP headers (Host may arrive in next packet).
     // Do short non-blocking-ish reads to avoid long stalls on slow/incomplete clients.
-    while (request.find("\r\n\r\n") == std::string::npos && request.size() < 8192) {
+    while (request.find("\r\n\r\n") == std::string::npos && request.size() < maxHttpRequestBytes()) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
@@ -587,6 +599,8 @@ void WebUi::handleClient(int fd) {
     const bool want_debug_sharechain = (logical_path == "/debug/sharechain");
     const bool want_debug_config = (logical_path == "/debug/config");
     const bool want_debug_payouts = (logical_path == "/debug/payouts");
+    const bool want_healthz = (logical_path == "/healthz");
+    const bool want_readyz = (logical_path == "/readyz");
     const std::string remote_ip = clientIpForRateLimit(request, fd);
     bool want_recent = (pathname.find("/recent") != std::string::npos);
     bool want_json = (pathname.find("/stats") != std::string::npos && pathname.find("/recent") == std::string::npos);
@@ -610,8 +624,35 @@ void WebUi::handleClient(int fd) {
         logical_path == "/classic/metrics.json" || logical_path == "/static/classic/metrics.json";
     std::string body;
     std::string content_type;
+    bool overloaded = false;
+    if (request.size() >= maxHttpRequestBytes() && request.find("\r\n\r\n") == std::string::npos) {
+        overloaded = true;
+        body = "request_too_large";
+        content_type = "text/plain; charset=utf-8";
+    } else if ((want_json || want_recent || want_classic_metrics || want_classic_payouts || want_classic_miners) &&
+               !allowStatsRequestForIp(remote_ip)) {
+        overloaded = true;
+        body = "{\"error\":\"rate_limited\",\"hint\":\"too many requests\"}";
+        content_type = "application/json";
+    }
     const bool is_ping_probe = (query_string.find("ping=") != std::string::npos);
-    if (want_json && is_ping_probe && !allowStatsRequestForIp(remote_ip)) {
+    if (overloaded) {
+        // handled above
+    } else if (want_healthz) {
+        body = "{\"status\":\"ok\"}";
+        content_type = "application/json";
+    } else if (want_readyz) {
+        WebUiStats s;
+        try {
+            s = get_stats_ ? get_stats_() : WebUiStats();
+        } catch (...) {
+            s = WebUiStats();
+        }
+        const bool ready = s.daemon_synced && s.block_height > 0 && (s.p2p_peers > 0 || s.p2p_peers_out > 0);
+        body = ready ? "{\"status\":\"ready\"}"
+                     : "{\"status\":\"not_ready\",\"hint\":\"need synced daemon and at least one peer\"}";
+        content_type = "application/json";
+    } else if (want_json && is_ping_probe && !allowStatsRequestForIp(remote_ip)) {
         body = "{\"error\":\"rate_limited\",\"hint\":\"too many /stats requests\"}";
         content_type = "application/json";
     } else if (want_debug_miners) {
@@ -829,15 +870,17 @@ void WebUi::handleClient(int fd) {
             content_type = "text/html; charset=utf-8";
         }
     }
-    int status = (want_qr && body == "Not Found") ? 404
+    int status = (request.size() >= maxHttpRequestBytes() && request.find("\r\n\r\n") == std::string::npos) ? 413
+        : (want_qr && body == "Not Found") ? 404
         : ((want_json || want_share_json || want_web_explorer || want_stats_json_compat || want_peer_addresses ||
-            want_debug_miners || want_debug_payouts) &&
+            want_debug_miners || want_debug_payouts || want_healthz || want_readyz) &&
                    body.find("\"rate_limited\"") != std::string::npos
                ? 429
                : (want_web_explorer && body == "{\"error\":\"not_found\"}") ? 404
                                                                             : 200);
     std::ostringstream out;
-    out << "HTTP/1.0 " << status << (status == 404 ? " Not Found" : " OK") << "\r\n"
+    out << "HTTP/1.0 " << status
+        << (status == 404 ? " Not Found" : status == 413 ? " Payload Too Large" : " OK") << "\r\n"
         << "Content-Type: " << content_type << "\r\n";
     if (want_classic_index || want_classic_graphs || want_classic_share || want_classic_payouts || want_classic_miners ||
         want_web_explorer || want_stats_json_compat || want_peer_addresses || want_debug_miners || want_debug_payouts)
@@ -1210,6 +1253,19 @@ std::string WebUi::buildJson(const WebUiStats& s) {
       << ",\"stratum_authorized_sessions\":" << s.stratum_authorized_sessions
       << ",\"stratum_pending_sessions\":" << s.stratum_pending_sessions
       << ",\"p2p_peers\":" << s.p2p_peers << ",\"p2p_peers_in\":" << s.p2p_peers_in << ",\"p2p_peers_out\":" << s.p2p_peers_out
+      << ",\"scheduler\":{\"queue_depth\":" << s.scheduler_queue_depth
+      << ",\"pending_requests\":" << s.scheduler_pending_requests
+      << ",\"backfill_sent\":" << s.scheduler_backfill_sent
+      << ",\"backfill_success\":" << s.scheduler_backfill_success << "}"
+      << ",\"peers\":{\"total\":" << s.p2p_peers
+      << ",\"active\":" << s.peers_active
+      << ",\"score_distribution\":{\"0-25\":" << s.peer_score_0_25
+      << ",\"25-50\":" << s.peer_score_25_50
+      << ",\"50-75\":" << s.peer_score_50_75
+      << ",\"75-100\":" << s.peer_score_75_100 << "}}"
+      << ",\"sharechain\":{\"orphan_ratio\":" << s.sharechain_orphan_ratio
+      << ",\"best_depth\":" << s.sharechain_best_depth
+      << ",\"depth_growth_rate\":" << s.sharechain_depth_growth_rate << "}"
       << ",\"uptime_sec\":" << static_cast<int>(s.uptime_sec)
       << ",\"uptime_formatted\":\"" << formatUptime(s.uptime_sec) << "\""
       << ",\"daemon_synced\":" << (s.daemon_synced ? "true" : "false")
