@@ -510,6 +510,16 @@ static bool payout_diag_log_enabled() {
     return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
 }
 
+static bool next_parent_with_fallback(const ShareTracker& tracker, const uint256_t& cur, uint256_t& out_parent) {
+    if (tracker.get_parent(cur, out_parent)) return true;
+    ShareChainMeta m{};
+    if (tracker.get_meta(cur, m)) {
+        out_parent = m.previous_share_hash;
+        return true;
+    }
+    return false;
+}
+
 std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net, const WorkConfig& wc,
                                            ShareTracker& tracker, double* out_rpc_ms) {
     if (!net) return std::nullopt;
@@ -1163,17 +1173,27 @@ static std::map<std::string, double> get_current_payouts_coins_simple(const Shar
     uint256_t cur = *best_opt;
     std::map<std::string, double> acc;
     double total_w = 0.0;
+    int processed = 0;
     for (int i = 0; i < max_shares; ++i) {
         if (uint256_is_zero(cur)) break;
         StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
+        if (!tracker.get(cur, sw)) {
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] missing share at index=" << i << " hash=" << uint256_to_hex(cur)
+                          << ", trying parent fallback\n";
+            }
+            uint256_t p{};
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
+            cur = p;
+            continue;
+        }
         uint32_t sbits = 0;
         uint16_t don = 0;
         std::array<uint8_t, 20> pk{};
         if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
                                                        net->p2pool_segwit_activation_version)) {
             uint256_t p{};
-            if (!tracker.get_parent(cur, p)) break;
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
             cur = p;
             continue;
         }
@@ -1184,9 +1204,14 @@ static std::map<std::string, double> get_current_payouts_coins_simple(const Shar
         if (!addr.empty() && addr != "unknown") {
             acc[addr] += w;
             total_w += w;
+            ++processed;
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] Processing share #" << processed << ": hash=" << uint256_to_hex(cur)
+                          << ", address=" << addr << ", weight=" << w << '\n';
+            }
         }
         uint256_t parent{};
-        if (!tracker.get_parent(cur, parent)) break;
+        if (!next_parent_with_fallback(tracker, cur, parent) || uint256_is_zero(parent)) break;
         cur = parent;
     }
     if (total_w <= 0.0) return out;
@@ -1194,8 +1219,12 @@ static std::map<std::string, double> get_current_payouts_coins_simple(const Shar
     for (const auto& pr : acc) out[pr.first] = (pr.second / total_w) * coin;
     if (payout_diag_log_enabled() && !out.empty()) {
         const int depth = sharechain_stored_depth_backward(tracker, *best_opt);
+        std::cerr << "[PAYOUT] Total shares processed: " << processed << ", unique addresses: " << out.size() << '\n';
         std::cerr << "[PAYOUT] PPLNS window: depth=" << depth << ", max_shares=" << max_shares << ", participants=" << out.size()
                   << " (simple)\n";
+        for (const auto& pr : out) {
+            std::cerr << "[PAYOUT] Final payout: address=" << pr.first << ", amount=" << pr.second << '\n';
+        }
     }
     return out;
 }
@@ -1205,17 +1234,27 @@ double sharechain_sum_bitcoin_difficulty_last_n(const ShareTracker& tracker, con
     if (!net || !best_opt.has_value() || max_shares <= 0) return 0.0;
     uint256_t cur = *best_opt;
     double sum = 0.0;
+    int processed = 0;
     for (int i = 0; i < max_shares; ++i) {
         if (uint256_is_zero(cur)) break;
         StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
+        if (!tracker.get(cur, sw)) {
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] missing share at index=" << i << " hash=" << uint256_to_hex(cur)
+                          << ", trying parent fallback\n";
+            }
+            uint256_t p{};
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
+            cur = p;
+            continue;
+        }
         uint32_t sbits = 0;
         uint16_t don = 0;
         std::array<uint8_t, 20> pk{};
         if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
                                                        net->p2pool_segwit_activation_version)) {
             uint256_t p{};
-            if (!tracker.get_parent(cur, p)) break;
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
             cur = p;
             continue;
         }
@@ -1261,17 +1300,27 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     };
 
     uint256_t cur = best;
+    int processed = 0;
     for (int i = 0; i < max_shares; ++i) {
         if (uint256_is_zero(cur)) break;
         StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
+        if (!tracker.get(cur, sw)) {
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] missing share at index=" << i << " hash=" << uint256_to_hex(cur)
+                          << ", trying parent fallback\n";
+            }
+            uint256_t p{};
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
+            cur = p;
+            continue;
+        }
         uint32_t sbits = 0;
         uint16_t don = 0;
         std::array<uint8_t, 20> pk{};
         if (!share_wire_extract_weights_for_generation(sw.data(), sw.size(), &sbits, &don, &pk,
                                                        net->p2pool_segwit_activation_version)) {
             uint256_t p{};
-            if (!tracker.get_parent(cur, p)) break;
+            if (!next_parent_with_fallback(tracker, cur, p) || uint256_is_zero(p)) break;
             cur = p;
             continue;
         }
@@ -1285,6 +1334,13 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
         BN_set_word(w_scr, 65535u - don);
         BN_mul(w_scr, w_scr, att, ctx);
         std::vector<uint8_t> scr = script_p2pkh20(pk);
+        const std::string addr_dbg = encode_payout_address_from_script(net, scr);
+        if (payout_diag_log_enabled()) {
+            const double w_dbg = share_compact_to_bitcoin_difficulty(sbits) * static_cast<double>(65535u - don) / 65535.0;
+            std::cerr << "[PAYOUT] Processing share #" << (processed + 1) << ": hash=" << uint256_to_hex(cur)
+                      << ", address=" << addr_dbg << ", weight=" << w_dbg << '\n';
+        }
+        ++processed;
 
         BIGNUM* sum_if = BN_CTX_get(ctx);
         BN_add(sum_if, total_w, tw2);
@@ -1295,7 +1351,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
             if (rem != 0) BN_sub_word(gap, rem);
             if (BN_is_zero(gap)) {
                 uint256_t parent{};
-                if (!tracker.get_parent(cur, parent)) break;
+                if (!next_parent_with_fallback(tracker, cur, parent) || uint256_is_zero(parent)) break;
                 cur = parent;
                 continue;
             }
@@ -1317,7 +1373,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
         BN_add(weights[scr], weights[scr], w_scr);
         BN_add(total_w, total_w, tw2);
         uint256_t parent{};
-        if (!tracker.get_parent(cur, parent)) break;
+        if (!next_parent_with_fallback(tracker, cur, parent) || uint256_is_zero(parent)) break;
         cur = parent;
     }
 
@@ -1364,8 +1420,12 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     if (remainder != 0) out[don_key] = static_cast<double>(remainder) / 1e8;
 
     if (payout_diag_log_enabled() && !out.empty()) {
+        std::cerr << "[PAYOUT] Total shares processed: " << processed << ", unique addresses: " << out.size() << '\n';
         std::cerr << "[PAYOUT] PPLNS window: depth=" << height << ", max_shares=" << max_shares << ", participants=" << out.size()
                   << '\n';
+        for (const auto& pr : out) {
+            std::cerr << "[PAYOUT] Final payout: address=" << pr.first << ", amount=" << pr.second << '\n';
+        }
     }
 
     BN_CTX_end(ctx);
