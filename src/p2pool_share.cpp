@@ -1414,16 +1414,53 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
             }
             sat = static_cast<int64_t>(BN_get_word(part));
         }
+        if (sat < 0 || sat > subsidy_sats) {
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] invalid sat value from BN path: sat=" << sat
+                          << ", subsidy_sats=" << subsidy_sats << " -> fallback simple\n";
+            }
+            free_weights();
+            BN_CTX_end(ctx);
+            BN_CTX_free(ctx);
+            return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
+        }
+        if (paid_sum > subsidy_sats - sat) {
+            if (payout_diag_log_enabled()) {
+                std::cerr << "[PAYOUT] paid_sum overflow/overpay risk: paid_sum=" << paid_sum
+                          << ", sat=" << sat << ", subsidy_sats=" << subsidy_sats << " -> fallback simple\n";
+            }
+            free_weights();
+            BN_CTX_end(ctx);
+            BN_CTX_free(ctx);
+            return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
+        }
         paid_sum += sat;
         std::string addr = encode_payout_address_from_script(net, pr.first);
         out[addr] = static_cast<double>(sat) / 1e8;
     }
     free_weights();
 
+    if (paid_sum < 0 || paid_sum > subsidy_sats) {
+        if (payout_diag_log_enabled()) {
+            std::cerr << "[PAYOUT] invalid paid_sum=" << paid_sum << ", subsidy_sats=" << subsidy_sats
+                      << " -> fallback simple\n";
+        }
+        BN_CTX_end(ctx);
+        BN_CTX_free(ctx);
+        return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
+    }
     const int64_t remainder = subsidy_sats - paid_sum;
     if (remainder != 0) out[don_key] = static_cast<double>(remainder) / 1e8;
 
     if (payout_diag_log_enabled() && !out.empty()) {
+        char* tw_dec = BN_bn2dec(total_w);
+        char* sub_dec = BN_bn2dec(bn_sub);
+        if (tw_dec && sub_dec) {
+            std::cerr << "[PAYOUT] total_weight_bn=" << tw_dec << ", subsidy_sats_bn=" << sub_dec
+                      << ", paid_sum_sats=" << paid_sum << ", remainder_sats=" << remainder << '\n';
+        }
+        OPENSSL_free(tw_dec);
+        OPENSSL_free(sub_dec);
         std::cerr << "[PAYOUT] Total shares processed: " << processed << ", unique addresses: " << out.size() << '\n';
         std::cerr << "[PAYOUT] PPLNS window: depth=" << height << ", max_shares=" << max_shares << ", participants=" << out.size()
                   << '\n';
