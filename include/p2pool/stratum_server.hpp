@@ -40,6 +40,10 @@ struct StratumWorkerUiRow {
     std::string address_base;
     std::string worker_label;
     double hashrate_hs = 0;
+    /** Оценка "мертвого" хешрейта по доле rejected submit у воркера. */
+    double doa_hashrate_hs = 0;
+    /** Доля rejected среди submit (0..1). */
+    double doa_frac = 0;
     /** true если hashrate_hs оценён по интервалу между submit (в т.ч. reject), а не по accepted shares */
     bool hashrate_is_submit_estimate = false;
     double share_difficulty = 1;
@@ -145,6 +149,8 @@ private:
         double submit_any_ema_interval_sec = 0;
         std::chrono::steady_clock::time_point last_submit_any_time{};
         bool has_last_submit_any = false;
+        uint64_t accepted_submit_count = 0;
+        uint64_t rejected_submit_count = 0;
     };
     std::unordered_map<int, FdStat> fd_stat_;
     /** Простая защита от duplicate share submit (job_id+extranonce2+ntime+nonce+worker). */

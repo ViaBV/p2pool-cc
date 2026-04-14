@@ -1036,9 +1036,10 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       }
       o << "</p>";
     } else {
-      o << "<p style=\"font-size:0.8rem;color:var(--muted);margin:0 0 0.5rem 0\">Оценка хешрейта: по умолчанию по <strong>принятым</strong> шарам (Stratum diff × 2³² / EMA интервала). Если accepted ещё не было, показывается грубая оценка по интервалу между <code>mining.submit</code> (в т.ч. reject) — для тестов на слабом железе. Выплата — доля среди майнеров <strong>этого узла</strong> до комиссии ноды; не глобальный p2pool sharechain.</p>"
+      o << "<p style=\"font-size:0.8rem;color:var(--muted);margin:0 0 0.5rem 0\">Оценка хешрейта: по принятым шарам (или по submit при отсутствии accepted). DOA Hashrate — оценка по доле rejected submit у воркера.</p>"
         << "<table class=\"miners-table\"><thead><tr>"
-        << "<th>Address</th><th>Hashrate</th><th>Share difficulty</th><th>Time to share</th><th>Predicted payout</th>"
+        << "<th>" << (coinSymbolForNet(s.network_name)[0] ? coinSymbolForNet(s.network_name) : "Coin") << " Address</th>"
+        << "<th>Hashrate</th><th>DOA Hashrate</th><th>Share difficulty</th><th>Time to share</th><th>Predicted payout</th>"
         << "</tr></thead><tbody>";
       const bool use_rows = !s.miner_rows.empty();
       if (use_rows) {
@@ -1065,7 +1066,10 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
           o << "</td><td>" << formatHashrateHs(row.hashrate_hs);
           if (row.hashrate_is_submit_estimate && row.hashrate_hs > 0.0)
               o << " <span style=\"color:var(--muted)\">(оценка по submit)</span>";
-          o << "</td><td>" << sd_buf
+          char doa_buf[32];
+          std::snprintf(doa_buf, sizeof(doa_buf), "%.2f", std::max(0.0, row.doa_frac) * 100.0);
+          o << "</td><td>" << formatHashrateHs(row.doa_hashrate_hs) << " <span style=\"color:var(--muted)\">(" << doa_buf << "%)</span>"
+            << "</td><td>" << sd_buf
             << (s.vardiff_enabled ? " <span style=\"color:var(--muted)\">(vardiff)</span>" : "")
             << "</td><td>" << ett_buf << "</td><td>" << pay_cell << "</td></tr>";
         }
@@ -1083,7 +1087,7 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
               << "<span style=\"color:var(--muted)\">." << su.worker_label << "</span>";
           }
           o << "</td>"
-            << "<td colspan=\"4\" style=\"color:var(--muted)\">ожидание первой шары… (diff старт " << sd_buf << ")</td>"
+            << "<td colspan=\"5\" style=\"color:var(--muted)\">ожидание первой шары… (diff старт " << sd_buf << ")</td>"
             << "</tr>";
         }
       }
@@ -1314,6 +1318,8 @@ std::string WebUi::buildJson(const WebUiStats& s) {
         appendJsonString(o, r.worker_label);
         o << ",\"hashrate_hs\":" << r.hashrate_hs << ",\"hashrate_is_submit_estimate\":"
           << (r.hashrate_is_submit_estimate ? "true" : "false")
+          << ",\"doa_hashrate_hs\":" << r.doa_hashrate_hs
+          << ",\"doa_frac\":" << r.doa_frac
           << ",\"share_difficulty\":" << r.share_difficulty
           << ",\"time_to_share_sec\":" << r.time_to_share_sec
           << ",\"predicted_payout_frac\":" << r.predicted_payout_frac << '}';

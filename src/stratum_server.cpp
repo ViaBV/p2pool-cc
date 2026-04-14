@@ -554,6 +554,7 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
         std::lock_guard<std::mutex> lock(session_mutex_);
         auto now = std::chrono::steady_clock::now();
         auto& st = fd_stat_[client_fd];
+        st.accepted_submit_count += 1;
         st.last_difficulty = diff_used;
         double dt = -1.0;
         if (st.has_last_share) {
@@ -610,6 +611,11 @@ bool StratumServer::handleSubmit(int client_fd, const std::string& worker, const
     std::cout << "[DIAG] Stratum submit received: user=" << worker << ", job_id=" << job_id << std::endl;
     auto rej = [&](const char* reason, const std::string& detail = std::string()) {
         stratum_rejected_shares_total_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            auto it = fd_stat_.find(client_fd);
+            if (it != fd_stat_.end()) it->second.rejected_submit_count += 1;
+        }
         miningLogReject(worker, job_id, reason);
         std::cout << "[DIAG] Share rejected: user=" << worker << ", reason=\"" << reason << "\"";
         if (!detail.empty()) std::cout << " (" << detail << ")";
@@ -884,6 +890,8 @@ std::vector<StratumWorkerUiRow> StratumServer::getWorkerUiRows() const {
     std::unordered_map<std::string, StratumWorkerUiRow> agg;
     std::unordered_map<std::string, int> merge_count;
     std::unordered_map<std::string, bool> worker_has_accepted_hr;
+    std::unordered_map<std::string, uint64_t> worker_accept_cnt;
+    std::unordered_map<std::string, uint64_t> worker_reject_cnt;
     double pool_hr = 0.0;
     for (const auto& p : fd_to_worker_) {
         if (p.second.empty()) continue;
@@ -917,6 +925,8 @@ std::vector<StratumWorkerUiRow> StratumServer::getWorkerUiRows() const {
         int& mc = merge_count[p.second];
         mc += 1;
         row.hashrate_hs += hr;
+        worker_accept_cnt[p.second] += fs.accepted_submit_count;
+        worker_reject_cnt[p.second] += fs.rejected_submit_count;
         row.share_difficulty = (row.share_difficulty * (mc - 1) + d) / static_cast<double>(mc);
         row.time_to_share_sec =
             (row.time_to_share_sec * static_cast<double>(mc - 1) + ema_vis) / static_cast<double>(mc);
@@ -930,6 +940,13 @@ std::vector<StratumWorkerUiRow> StratumServer::getWorkerUiRows() const {
             kv.second.predicted_payout_frac = kv.second.hashrate_hs / pool_hr;
         else
             kv.second.predicted_payout_frac = 0.0;
+        const uint64_t a = worker_accept_cnt[kv.first];
+        const uint64_t r = worker_reject_cnt[kv.first];
+        const uint64_t t = a + r;
+        if (t > 0) {
+            kv.second.doa_frac = static_cast<double>(r) / static_cast<double>(t);
+            kv.second.doa_hashrate_hs = kv.second.hashrate_hs * kv.second.doa_frac;
+        }
         out.push_back(std::move(kv.second));
     }
     return out;
