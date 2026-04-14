@@ -498,7 +498,11 @@ static int sharechain_stored_depth_backward(const ShareTracker& tracker, uint256
         if (!tracker.get(cur, sw)) break;
         ++d;
         uint256_t p{};
-        if (!tracker.get_parent(cur, p)) break;
+        if (!tracker.get_parent(cur, p)) {
+            ShareChainMeta m{};
+            if (!tracker.get_meta(cur, m)) break;
+            p = m.previous_share_hash;
+        }
         if (uint256_is_zero(p)) break;
         cur = p;
     }

@@ -41,6 +41,8 @@ public:
     void setOnBlockFound(std::function<void(std::string)> cb) { on_block_found_ = std::move(cb); }
     /** Broadcast shares to all peers (Python send_shares / message_shares: varint count + packed shares). */
     void broadcastShares(const std::vector<std::vector<uint8_t>>& wires);
+    /** Request missing share (and its recent parents) from connected peers. */
+    void requestShare(const uint256_t& share_hash, uint64_t parents = 128);
 
 private:
     void acceptLoop();
@@ -60,6 +62,7 @@ private:
                        const std::vector<std::vector<uint8_t>>* shares = nullptr);
     /** Parse n packed shares (share_type wire each) from payload[pos..]. */
     void ingestPackedShareList(const uint8_t* payload, size_t len, size_t& pos, uint64_t n, int source_fd);
+    void backfillBestChain(size_t max_depth = 512, size_t max_requests = 64, uint64_t parents = 256);
     bool parseVersion(const std::vector<uint8_t>& payload, uint32_t& version_out, uint64_t& nonce_out, std::string& sub_version_out, uint256_t* best_share_hash_out);
     void outboundLoop(const std::vector<std::pair<std::string, uint16_t>>& bootstrap_peers);
     void pingLoop();
@@ -87,6 +90,7 @@ private:
     uint64_t my_nonce_{0};  // for outbound (self-connect check)
     std::set<uint256_t> remote_tx_hashes_;
     std::map<std::string, std::chrono::steady_clock::time_point> recent_connect_back_;
+    std::map<uint256_t, std::chrono::steady_clock::time_point> recent_share_requests_;
 };
 
 } // namespace p2pool

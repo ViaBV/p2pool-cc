@@ -54,7 +54,30 @@ static bool readVarstr(ReadCursor& r, const uint8_t*& start, size_t& len) {
 
 static bool tracker_diag_enabled() {
     const char* e = std::getenv("P2POOL_TRACKER_DIAG");
+    if (e && e[0] == '1') return true;
+    e = std::getenv("P2POOL_TRACKER_LOG");
     return e && e[0] == '1';
+}
+
+static bool parse_meta_minimal_fallback(const uint8_t* wire, size_t wire_len, ShareChainMeta& out) {
+    ReadCursor r{wire, wire + wire_len};
+    uint64_t type_val = 0;
+    if (!readVarint(r, type_val) || type_val > 255) return false;
+    const uint8_t* contents = nullptr;
+    size_t contents_len = 0;
+    if (!readVarstr(r, contents, contents_len)) return false;
+
+    // Minimal legacy-compatible fallback:
+    // [version varint][prev_block 32][timestamp 4][bits 4][nonce 4][previous_share_hash 32]...
+    ReadCursor cr{contents, contents + contents_len};
+    uint64_t version_u64 = 0;
+    if (!readVarint(cr, version_u64)) return false;
+    if (cr.left() < 32 + 4 + 4 + 4 + 32) return false;
+    cr.p += 32 + 4 + 4 + 4;
+    memcpy(out.previous_share_hash.data(), cr.p, 32);
+    out.has_abswork = false;
+    out.stale_info = 0;
+    return true;
 }
 
 /** jtoomim data.py BaseShare.get_dynamic_types: new_transaction_hashes + transaction_hash_refs only if VERSION < 34;
@@ -567,10 +590,17 @@ bool share_wire_parse_meta(const uint8_t* wire, size_t wire_len, ShareChainMeta&
     std::vector<uint256_t> merkle_branch;
     bool use_segwit_merkle = false;
     std::vector<uint256_t> segwit_merkle_branch;
-    return parseShareContents(cr, (uint8_t)type_val, segwit_activation_version, version, prev_block, timestamp, bits, nonce,
-                              share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
-                              hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
-                              &out);
+    if (parseShareContents(cr, (uint8_t)type_val, segwit_activation_version, version, prev_block, timestamp, bits, nonce,
+                           share_info_start, share_info_len, ref_merkle_branch, last_txout_nonce,
+                           hash_link_state, hash_link_length, merkle_branch, use_segwit_merkle, segwit_merkle_branch,
+                           &out)) {
+        return true;
+    }
+
+    std::cerr << "[PARSE] Standard parse FAILED, trying legacy fallback... type=" << type_val << '\n';
+    const bool ok = parse_meta_minimal_fallback(wire, wire_len, out);
+    std::cerr << "[PARSE] Legacy fallback: " << (ok ? "SUCCESS" : "FAILED") << '\n';
+    return ok;
 }
 
 /** Compare abswork as 128-bit little-endian unsigned. */
@@ -644,6 +674,8 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
             std::cerr << "[TRACKER] Best share updated: old=" << (old_best ? uint256_to_hex(*old_best) : std::string("None")) << " new="
                       << (new_best ? uint256_to_hex(*new_best) : std::string("None")) << '\n';
         if (new_best.has_value()) {
+            const size_t best_depth = chain_depth(*new_best);
+            std::cerr << "[TRACKER] chain depth from best: " << best_depth << '\n';
             std::vector<std::string> chain_hex;
             uint256_t cur = *new_best;
             for (int i = 0; i < 10; ++i) {
@@ -731,8 +763,17 @@ std::optional<uint256_t> ShareTracker::best_share_hash() const {
 bool ShareTracker::get_parent(const uint256_t& share_hash, uint256_t& out_parent) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = parent_share_.find(share_hash);
-    if (it == parent_share_.end()) return false;
+    if (it == parent_share_.end()) {
+        if (tracker_diag_enabled()) {
+            std::cerr << "[TRACKER] get_parent(" << uint256_to_hex(share_hash) << ") -> NOT FOUND\n";
+        }
+        return false;
+    }
     out_parent = it->second;
+    if (tracker_diag_enabled()) {
+        std::cerr << "[TRACKER] get_parent(" << uint256_to_hex(share_hash) << ") -> found parent="
+                  << uint256_to_hex(out_parent) << '\n';
+    }
     return true;
 }
 
@@ -762,6 +803,25 @@ size_t ShareTracker::chain_depth_unlocked_(const uint256_t& share_hash) const {
 size_t ShareTracker::chain_depth(const uint256_t& share_hash) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return chain_depth_unlocked_(share_hash);
+}
+
+std::vector<uint256_t> ShareTracker::collect_missing_parents_from_best(size_t max_depth, size_t max_missing) const {
+    std::vector<uint256_t> missing;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!best_share_hash_.has_value() || max_depth == 0 || max_missing == 0) return missing;
+    uint256_t cur = *best_share_hash_;
+    for (size_t depth = 0; depth < max_depth; ++depth) {
+        auto it = parent_share_.find(cur);
+        if (it == parent_share_.end()) break;
+        const uint256_t& parent = it->second;
+        if (uint256_is_zero(parent)) break;
+        if (by_hash_.find(parent) == by_hash_.end()) {
+            missing.push_back(parent);
+            if (missing.size() >= max_missing) break;
+        }
+        cur = parent;
+    }
+    return missing;
 }
 
 bool ShareTracker::is_doa(const uint256_t& share_hash) const {

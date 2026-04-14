@@ -87,6 +87,9 @@ public:
     /** Число известных предков по parent_share_ до нулевого родителя (глубина в локальной цепочке). */
     size_t chain_depth(const uint256_t& share_hash) const;
 
+    /** Collect missing parent hashes walking backward from best share (for targeted P2P backfill). */
+    std::vector<uint256_t> collect_missing_parents_from_best(size_t max_depth, size_t max_missing = 128) const;
+
     /** True if stale_info indicates dead-on-arrival (Python: 254). */
     bool is_doa(const uint256_t& share_hash) const;
 
