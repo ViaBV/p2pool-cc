@@ -614,6 +614,11 @@ static int cmp_abswork16(const uint8_t a[16], const uint8_t b[16]) {
 ShareTracker::ShareTracker(const uint8_t* identifier, uint32_t segwit_activation_version)
     : identifier_(identifier), segwit_activation_version_(segwit_activation_version) {}
 
+void ShareTracker::setOnBestShareChanged(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(best_changed_cb_mutex_);
+    on_best_share_changed_ = std::move(cb);
+}
+
 bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
     uint64_t wire_share_type = 0;
     {
@@ -707,6 +712,14 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
             ch << "]\n";
             std::cerr << ch.str();
         }
+    }
+    if (best_changed && new_best.has_value()) {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(best_changed_cb_mutex_);
+            cb = on_best_share_changed_;
+        }
+        if (cb) cb();
     }
     return true;
 }

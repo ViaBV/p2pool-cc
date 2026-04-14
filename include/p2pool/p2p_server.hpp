@@ -56,6 +56,8 @@ public:
     void broadcastShares(const std::vector<std::vector<uint8_t>>& wires);
     /** Request missing share (and its recent parents) from connected peers. */
     void requestShare(const uint256_t& share_hash, uint64_t parents = 128);
+    /** Запрос недостающих родителей вдоль текущего best (как после handshake / периодический tick). */
+    void requestBackfillFromBest(size_t max_depth = 1024, size_t max_requests = 64, uint64_t parents = 256);
     SchedulerStats getSchedulerStats() const;
     PeerScoreHistogram getPeerScoreHistogram() const;
 

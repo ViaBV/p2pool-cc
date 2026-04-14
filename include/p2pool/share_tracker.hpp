@@ -12,6 +12,7 @@
 #include <array>
 #include <deque>
 #include <chrono>
+#include <functional>
 
 namespace p2pool {
 
@@ -110,6 +111,9 @@ public:
     /** Окна 15m / 1h / 24h по timestamp шар на sharechain (как estimate_sharechain_miner_hashrates). */
     std::vector<MinerStats> getGlobalMinerStats(const NetConfig* net) const;
 
+    /** Вызывается без удержания mutex трекера (для P2P backfill / sync). Только при смене best_share по abswork. */
+    void setOnBestShareChanged(std::function<void()> cb);
+
 private:
     /** Like chain_depth() but caller must hold mutex_. */
     size_t chain_depth_unlocked_(const uint256_t& share_hash) const;
@@ -117,6 +121,8 @@ private:
     const uint8_t* identifier_;
     uint32_t segwit_activation_version_{};
     mutable std::mutex mutex_;
+    mutable std::mutex best_changed_cb_mutex_;
+    std::function<void()> on_best_share_changed_;
     std::map<uint256_t, StoredShare> by_hash_;
     std::map<uint256_t, uint256_t> parent_share_; /**< share header hash -> previous_share_hash */
     std::map<uint256_t, ShareChainMeta> meta_;

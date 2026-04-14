@@ -262,6 +262,7 @@ int main(int argc, char* argv[]) {
     });
     p2p.setOnBlockFound([&recent_data](const std::string& hash_hex) { recent_data.addBlock(0, hash_hex); });
     p2p.startOutbound(net->bootstrap_peers);
+    share_tracker.setOnBestShareChanged([&p2p]() { p2p.requestBackfillFromBest(); });
 
     StratumServer stratum(stratum_port, [&rpc, &work_builder, &recent_data, net, &share_tracker, &p2p](const BlockHeader& header,
                                                                                                        const std::string& worker,

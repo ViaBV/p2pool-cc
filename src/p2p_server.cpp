@@ -1268,9 +1268,6 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         if (was_requested) {
             std::cerr << "[P2P] Received requested share: hash=" << uint256_hex_be(key) << ", added=YES\n";
         }
-        if (const auto best = tracker_->best_share_hash(); best.has_value() && *best == key) {
-            backfillBestChain(1024, 64, 256);
-        }
         const size_t depth = tracker_->chain_depth(key);
         if (p2pool_p2p_share_wire_diag_enabled()) {
             std::string pl;
@@ -1465,6 +1462,10 @@ void P2pServer::requestShare(const uint256_t& share_hash, uint64_t parents) {
         req.push_back(0);
         sendPacket(fd, "sharereq", req.data(), req.size());
     }
+}
+
+void P2pServer::requestBackfillFromBest(size_t max_depth, size_t max_requests, uint64_t parents) {
+    backfillBestChain(max_depth, max_requests, parents);
 }
 
 P2pServer::SchedulerStats P2pServer::getSchedulerStats() const {
