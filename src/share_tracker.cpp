@@ -99,20 +99,69 @@ static uint256_t checkMerkleLink(uint256_t tip, const std::vector<uint256_t>& br
     return tip;
 }
 
+static std::string bytes_hex_lower(const uint8_t* p, size_t n) {
+    static const char* hx = "0123456789abcdef";
+    std::string out;
+    out.resize(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t b = p[i];
+        out[2 * i] = hx[(b >> 4) & 0x0f];
+        out[2 * i + 1] = hx[b & 0x0f];
+    }
+    return out;
+}
+
 /** VarStr payout address (share type ≥34) → 20-byte hash160 (P2PKH pubkey hash или P2SH script hash). */
 static bool decode_payout_varstr_to_pubhash20(const std::string& addr, std::array<uint8_t, 20>& out) {
-    std::optional<std::string> dec;
-    dec = decode_address_p2pkh(addr, 0x00);
-    if (!dec) dec = decode_address_p2sh(addr, 0x05);
-    if (!dec) dec = decode_address_cashaddr_p2pkh(addr, "bitcoincash");
-    if (!dec) dec = decode_address_cashaddr_p2sh(addr, "bitcoincash");
-    if (!dec) dec = decode_address(addr, 0x00, "bc");
-    if (!dec) dec = decode_address(addr, 0x30, "ltc");
-    if (!dec) dec = decode_address(addr, 0x1e, "dgb");
-    if (!dec) dec = decode_address_p2pkh(addr, 0x47);
-    if (!dec) dec = decode_address_p2pkh(addr, 0x30);
-    if (!dec) dec = decode_address_p2pkh(addr, 0x1e);
-    if (!dec) dec = decode_address_p2pkh(addr, 0x4c);
+    auto try_decode_any = [](const std::string& s) -> std::optional<std::string> {
+        std::optional<std::string> dec;
+        dec = decode_address_p2pkh(s, 0x00);                    // legacy BCH/BTC P2PKH (1...)
+        if (!dec) dec = decode_address_p2sh(s, 0x05);           // legacy BCH/BTC P2SH (3...)
+        if (!dec) dec = decode_address_cashaddr_p2pkh(s, "bitcoincash");
+        if (!dec) dec = decode_address_cashaddr_p2sh(s, "bitcoincash");
+        // keep old multi-net fallbacks for mixed deployments
+        if (!dec) dec = decode_address(s, 0x00, "bc");
+        if (!dec) dec = decode_address(s, 0x30, "ltc");
+        if (!dec) dec = decode_address(s, 0x1e, "dgb");
+        if (!dec) dec = decode_address_p2pkh(s, 0x47);
+        if (!dec) dec = decode_address_p2pkh(s, 0x30);
+        if (!dec) dec = decode_address_p2pkh(s, 0x1e);
+        if (!dec) dec = decode_address_p2pkh(s, 0x4c);
+        return dec;
+    };
+
+    std::optional<std::string> dec = try_decode_any(addr);
+    if (!dec) {
+        // common BCH varstr variants: bare q/p payload or different prefixes.
+        std::string lower = addr;
+        for (char& c : lower)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        if (lower.rfind("q", 0) == 0 || lower.rfind("p", 0) == 0) dec = try_decode_any("bitcoincash:" + lower);
+        if (!dec && lower.rfind("bchtest:", 0) == 0) dec = try_decode_any("bitcoincash:" + lower.substr(8));
+        if (!dec && lower.rfind("simpleledger:", 0) == 0) dec = try_decode_any("bitcoincash:" + lower.substr(12));
+    }
+    if (!dec && addr.size() == 40) {
+        // last-resort: raw 20-byte hash as hex
+        bool hex_ok = true;
+        std::string raw;
+        raw.reserve(20);
+        for (size_t i = 0; i < 40; i += 2) {
+            const auto cv = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+                if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+                return -1;
+            };
+            int hi = cv(addr[i]);
+            int lo = cv(addr[i + 1]);
+            if (hi < 0 || lo < 0) {
+                hex_ok = false;
+                break;
+            }
+            raw.push_back(static_cast<char>((hi << 4) | lo));
+        }
+        if (hex_ok) dec = raw;
+    }
     if (!dec || dec->size() != 20) return false;
     memcpy(out.data(), dec->data(), 20);
     return true;
@@ -157,10 +206,27 @@ static bool parseShareContents(ReadCursor& r, uint8_t share_type, uint32_t segwi
         const uint8_t* addr_ptr = nullptr;
         size_t addr_len = 0;
         if (!readVarstr(r, addr_ptr, addr_len)) return false;
+        const bool extract_log = []() {
+            const char* ex = std::getenv("P2POOL_EXTRACT_LOG");
+            return ex && ex[0] == '1' && (ex[1] == '\0' || ex[1] == ' ');
+        }();
         if (out_share_data_pubkey_hash) {
             if (addr_len == 0) return false;
             const std::string addr(reinterpret_cast<const char*>(addr_ptr), addr_len);
-            if (!decode_payout_varstr_to_pubhash20(addr, *out_share_data_pubkey_hash)) return false;
+            if (extract_log) {
+                std::cerr << "[EXTRACT] type=" << static_cast<int>(share_type) << ", varstr_len=" << addr_len
+                          << ", address=\"" << addr << "\"\n";
+            }
+            if (!decode_payout_varstr_to_pubhash20(addr, *out_share_data_pubkey_hash)) {
+                if (extract_log) {
+                    std::cerr << "[EXTRACT] Decode FAILED for address: \"" << addr << "\"\n";
+                }
+                return false;
+            }
+            if (extract_log) {
+                std::cerr << "[EXTRACT] Decoded pubkey_hash: "
+                          << bytes_hex_lower(out_share_data_pubkey_hash->data(), out_share_data_pubkey_hash->size()) << '\n';
+            }
         }
         if (r.left() < 8 + 2 + 1) return false;
         if (out_share_data_donation) {
