@@ -33,19 +33,12 @@
 </div>
 
 <p class="row"><strong>Version:</strong> <span id="ver">…</span></p>
-<p class="row"><strong>Pool rate (this node, est.):</strong> <span id="poolRate">—</span></p>
-<p class="row"><strong>Total pool hashrate (same estimate):</strong> <span id="totalHr">—</span></p>
-<p class="row"><strong>Blockchain network hashrate (RPC):</strong> <span id="chainHr">—</span></p>
-<p class="row"><strong>Global pool rate (sharechain):</strong> <span id="globalPoolHr">—</span></p>
-<p class="row"><strong>Share difficulty:</strong> <span id="shareDiff">—</span></p>
-<p class="row"><strong>Node uptime:</strong> <span id="uptime">—</span></p>
-<p class="row"><strong>Peers:</strong> <span id="peersOut">—</span> out, <span id="peersIn">—</span> in</p>
-<p class="row"><strong>Local rate (sum of workers on this node):</strong> <span id="localRate">—</span></p>
-<p class="row"><strong>Expected time to share:</strong> <span id="ettShare">—</span></p>
+<p class="row"><strong>Pool rate:</strong> <span id="poolRateLine">—</span> &nbsp; <strong>Share difficulty:</strong> <span id="shareDiff">—</span></p>
+<p class="row"><strong>Node uptime:</strong> <span id="uptime">—</span> &nbsp; <strong>Peers:</strong> <span id="peersLine">—</span></p>
+<p class="row"><strong>Local rate:</strong> <span id="localRateLine">—</span> &nbsp; <strong>Expected time to share:</strong> <span id="ettShare">—</span></p>
 <p class="row"><strong>Client ping:</strong> <span id="clientPing">measuring…</span> <button id="clientPingBtn">Measure now</button></p>
 <p class="row muted" id="clientPingHistory">Ping history: —</p>
-<p class="row"><strong>Shares:</strong> <span id="sharesTotal">—</span> total (<span id="sharesOrphan">—</span> P2P 1h, <span id="sharesDead">—</span> Stratum rejected)</p>
-<p class="row"><strong>Efficiency:</strong> <span id="eff">—</span></p>
+<p class="row"><strong>Shares:</strong> <span id="sharesLine">—</span> &nbsp; <strong>Efficiency:</strong> <span id="eff">—</span></p>
 <p class="row"><strong>Payout if a block were found NOW:</strong> <span id="payoutNow">—</span> to <span id="payoutAddr">—</span>. <strong>Expected after mining for 24 hours:</strong> <span id="payout24">—</span> per block.</p>
 <p class="row"><strong>Current block value:</strong> <span id="blkVal">—</span> &nbsp; <strong>Expected time to block:</strong> <span id="ettBlock">—</span></p>
 
@@ -64,16 +57,9 @@
   <tbody id="blkBody"><tr><td colspan="4">Loading…</td></tr></tbody>
 </table>
 
-<h2>Sharechain miners (P2P, this node)</h2>
-<p class="note" style="margin-bottom:0.35rem">Окна 15m / 1h / 24h из <code>/stats</code> → <code>sharechain_miner_rows</code>. JSON: <a id="scmDebugLink" href="#">/debug/miners</a></p>
-<table>
-  <thead><tr><th>Address</th><th>15m</th><th>1h</th><th>24h</th><th>Shares (24h)</th></tr></thead>
-  <tbody id="scmBody"><tr><td colspan="5">Loading…</td></tr></tbody>
-</table>
-
 <h2>Payouts if a block were found NOW:</h2>
 <table>
-  <thead><tr><th>address</th><th>amount in</th></tr></thead>
+  <thead><tr><th>address</th><th>amount in <span id="payCoinHdr">BCH</span></th></tr></thead>
   <tbody id="payBody"><tr><td colspan="2">—</td></tr></tbody>
 </table>
 
@@ -178,33 +164,38 @@ async function refresh() {
     const net = j.network || '';
     const symbolMap = { bitcoin: 'BTC', bitcoincash: 'BCH', litecoin: 'LTC', digibyte: 'DGB', dash: 'DASH', dash_testnet: 'DASH' };
     document.getElementById('symbol').textContent = symbolMap[net] || net.toUpperCase() || 'COIN';
+    var sym = symbolMap[net] || 'COIN';
+    var pch = document.getElementById('payCoinHdr');
+    if (pch) pch.textContent = sym;
     document.getElementById('ver').textContent =
       'p2pool-cc ' + (j.p2pool_cc_version || '0.1.0') + ' · protocol ' + (j.protocol_version || '—') +
       ' · ' + (j.pow_algo || '') + ' · fee ' + (j.node_fee_pct != null ? j.node_fee_pct : '—') + '% / donation ' + (j.node_donation_pct != null ? j.node_donation_pct : '—') + '%';
 
     document.getElementById('uptime').textContent = j.uptime_formatted || '—';
-    document.getElementById('peersOut').textContent = j.p2p_peers_out != null ? j.p2p_peers_out : '—';
-    document.getElementById('peersIn').textContent = j.p2p_peers_in != null ? j.p2p_peers_in : '—';
+    var po = j.p2p_peers_out != null ? Number(j.p2p_peers_out) : 0;
+    var pi = j.p2p_peers_in != null ? Number(j.p2p_peers_in) : 0;
+    document.getElementById('peersLine').textContent = po + ' out, ' + pi + ' in';
     const sharesP2p = (j.recent_shares_1h_count != null) ? j.recent_shares_1h_count : j.recent_shares_7d_count;
     const stAcc = (j.stratum_accepted_shares_total != null && j.stratum_accepted_shares_total !== undefined)
       ? Number(j.stratum_accepted_shares_total) : 0;
     const stRej = (j.stratum_rejected_shares_total != null && j.stratum_rejected_shares_total !== undefined)
       ? Number(j.stratum_rejected_shares_total) : 0;
-    document.getElementById('sharesTotal').textContent = String(stAcc) + ' Stratum accepted';
-    document.getElementById('sharesOrphan').textContent =
-      (sharesP2p != null && sharesP2p > 0) ? String(sharesP2p) : '0';
-    document.getElementById('sharesDead').textContent = stRej > 0 ? String(stRej) : '0';
+    var orphanN = (sharesP2p != null && sharesP2p > 0) ? Number(sharesP2p) : 0;
+    var deadN = stRej > 0 ? stRej : 0;
+    document.getElementById('sharesLine').textContent =
+      String(stAcc) + ' total (' + orphanN + ' P2P 1h journal, ' + deadN + ' Stratum rejected)';
+    document.getElementById('eff').textContent =
+      (stAcc + deadN) > 0 ? ((100 * stAcc / (stAcc + deadN)).toFixed(2) + '%') : '—';
     var hint = document.getElementById('shareChainHint');
     if (hint) {
       var rs = (j.recent_shares || []).length;
       if (rs === 0 && (net === 'bitcoincash' || net === 'dash' || net === 'dash_testnet')) {
         hint.style.display = 'block';
         hint.textContent =
-          'Share explorer ниже — хэши шар в P2P sharechain. На ' + (net === 'bitcoincash' ? 'BCH' : 'Dash') +
-          ' локальный Stratum не заполняет этот список; принятые решения майнеров — в счётчике Stratum accepted и в логе P2POOL_MINING_LOG.';
+          'Share explorer lists P2P sharechain hashes. «My shares» lists this node’s Stratum-accepted P2Pool wires (after build_share_wire). If My shares is empty, check that fetch_job_p2pool succeeds (RPC + payout address).';
       } else if (rs === 0 && stAcc > 0) {
         hint.style.display = 'block';
-        hint.textContent = 'В P2P-журнале шар пока пусто; принятые Stratum-шары учтены в счётчике выше.';
+        hint.textContent = 'No P2P share hashes in the 1h journal yet; Stratum accepted count is above.';
       } else {
         hint.style.display = 'none';
         hint.textContent = '';
@@ -213,62 +204,29 @@ async function refresh() {
 
     document.getElementById('shareDiff').textContent =
       j.stratum_share_difficulty != null
-        ? String(j.stratum_share_difficulty) + (j.vardiff_enabled ? ' (start; vardiff on)' : ' (fixed)')
+        ? String(j.stratum_share_difficulty) + (j.vardiff_enabled ? ' (vardiff on)' : ' (fixed)')
         : '—';
     var poolHr = j.pool_hashrate_hs_est;
-    document.getElementById('poolRate').textContent = formatHs(poolHr);
-    document.getElementById('totalHr').textContent = formatHs(poolHr);
+    var gph = j.sharechain_global_pool_hashrate_hs;
+    var gdof = (j.sharechain_global_doa_frac != null && isFinite(j.sharechain_global_doa_frac)) ? j.sharechain_global_doa_frac : 0;
+    var poolLine = '—';
+    if (gph != null && isFinite(gph) && gph > 0) {
+      poolLine = formatHs(gph) + ' (' + (gdof * 100).toFixed(2) + '% DOA+orphan est.)';
+    }
+    document.getElementById('poolRateLine').textContent = poolLine;
     var sumLocal = 0;
     if (j.miner_rows && j.miner_rows.length) {
       j.miner_rows.forEach(function (m) { if (m.hashrate_hs > 0) sumLocal += m.hashrate_hs; });
     }
-    document.getElementById('localRate').textContent = sumLocal > 0 ? formatHs(sumLocal) : formatHs(poolHr);
-    document.getElementById('chainHr').textContent =
-      (j.chain_network_hashrate_hs != null && isFinite(j.chain_network_hashrate_hs) && j.chain_network_hashrate_hs > 0)
-        ? (formatHs(j.chain_network_hashrate_hs) + ' (getnetworkhashps)')
-        : '—';
-    var gph = j.sharechain_global_pool_hashrate_hs;
-    var gdoa = (j.sharechain_global_doa_hashrate_hs != null && isFinite(j.sharechain_global_doa_hashrate_hs)) ? j.sharechain_global_doa_hashrate_hs : 0;
-    var gdof = (j.sharechain_global_doa_frac != null && isFinite(j.sharechain_global_doa_frac)) ? j.sharechain_global_doa_frac : 0;
-    if (gph != null && isFinite(gph) && gph > 0) {
-      document.getElementById('globalPoolHr').textContent =
-        formatHs(gph) + ' (DOA ' + formatHs(gdoa) + ' / ' + (gdof * 100).toFixed(2) + '%)';
-    } else {
-      document.getElementById('globalPoolHr').textContent =
-        '— (нужна цепочка ≥10 шар в локальном трекере; после P2P к jtoomim появится оценка как в Python)';
-    }
-    (function () {
-      var dlink = document.getElementById('scmDebugLink');
-      if (dlink) dlink.href = poolUrlPath('/debug/miners');
-      var scb = document.getElementById('scmBody');
-      if (!scb) return;
-      scb.innerHTML = '';
-      var sc = j.sharechain_miner_rows;
-      if (!sc || !sc.length) {
-        scb.innerHTML = '<tr><td colspan="5" style="color:#666">Нет данных (мало шар в трекере за 24h или не разобран share_data).</td></tr>';
-        return;
-      }
-      var ax = explorerAddress(net);
-      for (var si = 0; si < sc.length && si < 200; si++) {
-        var m = sc[si];
-        var tr = document.createElement('tr');
-        var addr = m.address || '';
-        var short = m.address_short || addr;
-        var cell = (addr.indexOf('script:') === 0)
-          ? '<span class="hash">' + escapeHtml(short) + '</span>'
-          : '<a href="' + ax + escapeHtml(addr) + '" target="_blank" rel="noopener">' + escapeHtml(short) + '</a>';
-        tr.innerHTML = '<td class="hash">' + cell + '</td><td>' + formatHs(m.hashrate_15m_hs) + '</td><td>' + formatHs(m.hashrate_1h_hs) + '</td><td>' + formatHs(m.hashrate_24h_hs) + '</td><td>' + (m.shares_seen_24h != null ? String(m.shares_seen_24h) : '—') + '</td>';
-        scb.appendChild(tr);
-      }
-    })();
+    var localLine = sumLocal > 0 ? formatHs(sumLocal) : formatHs(poolHr);
+    localLine += ' (DOA: rejected ' + String(stRej) + ')';
+    document.getElementById('localRateLine').textContent = localLine;
     var ett = (j.miner_rows && j.miner_rows.length && j.miner_rows[0].time_to_share_sec > 0)
       ? ('~' + Math.round(j.miner_rows[0].time_to_share_sec) + ' s (1st worker)')
       : (j.vardiff_target_sec ? ('~' + j.vardiff_target_sec + ' s target') : '—');
     document.getElementById('ettShare').textContent = ett;
-    document.getElementById('eff').textContent = '—';
     var fee = (j.node_fee_pct != null ? j.node_fee_pct : 1) / 100;
     var cb = j.coinbase_value_sats || 0;
-    var sym = symbolMap[net] || 'COIN';
     var cp = j.current_payouts;
     var cpEntries = (cp && typeof cp === 'object') ? Object.keys(cp).map(function (k) { return [k, Number(cp[k])]; }).filter(function (x) { return x[0] && isFinite(x[1]) && x[1] > 0; }) : [];
     cpEntries.sort(function (a, b) { return b[1] - a[1]; });
@@ -463,6 +421,7 @@ document.getElementById('clientPingBtn').addEventListener('click', pingSnap);
 pingDraw(pingLoad());
 pingSnap();
 setInterval(pingSnap, 30000);
+
 </script>
 </body>
 </html>

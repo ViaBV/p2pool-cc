@@ -256,6 +256,11 @@ static std::string hex_prefix64_compact(const uint8_t* p, size_t len) {
     return o.str();
 }
 
+static bool p2pool_block_log_enabled() {
+    const char* e = std::getenv("P2POOL_BLOCK_LOG");
+    return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
+}
+
 static std::string compact_bits_hex(uint32_t bits) {
     std::ostringstream o;
     o << "0x" << std::hex << std::setw(8) << std::setfill('0') << static_cast<unsigned long>(bits) << std::dec;
@@ -1221,7 +1226,8 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         std::string hex = uint256_hex_be(key);
         if (on_share_added_) on_share_added_(hex);
         if (on_share_observed_) on_share_observed_(hex, wire);
-        if (!canonical) continue;
+        /* Block detection must run even when canonical header hash failed (fallback tracker key):
+         * header+bits often still parse; skipping hid network blocks from "Blocks found in last day". */
         if (header_bits && header_bits->first.size() == 80 && on_block_found_) {
             bool is_block = false;
             uint256_t block_hash;
@@ -1240,6 +1246,11 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
                     char buf[4];
                     snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned char>(block_hash.data()[j]));
                     block_hex += buf;
+                }
+                if (p2pool_block_log_enabled()) {
+                    std::cerr << "[BLOCK] Block found in P2P share! hash=" << block_hex << " height=" << depth
+                              << " block_target=0x" << std::hex << header_bits->second << std::dec
+                              << " share_key=" << hex << " canonical=" << (canonical ? "yes" : "no") << '\n';
                 }
                 on_block_found_(block_hex);
             }

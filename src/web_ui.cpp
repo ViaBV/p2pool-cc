@@ -929,17 +929,13 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       << "</style></head><body>"
       << "<div class=\"container\">";
     appendPoolNavRow(o, host, net, s.stratum_port);
-    if (s.daemon_synced)
-      o << "<div class=\"sync-ok\"><strong>Нода (full node):</strong> синхронизирована — пул активен; P2P к сети p2pool (BCH: объявляем protocol 3502 для совместимости с jtoomim после MINIMUM_PROTOCOL_VERSION 3500; входящие к cc — min 1400; остальные сети — см. /stats).</div>";
-    else
-      o << "<div class=\"sync-warn\"><strong>Нода:</strong> " << s.daemon_sync_hint << " — пул запущен, майнинг/шаблоны после синхронизации.</div>";
     o << "<h1>p2pool-cc</h1>"
-      << "<p class=\"sub\">" << net << " (" << algo << ") · Decentralized mining pool</p>"
+      << "<p class=\"sub\">" << net << " (" << algo << ")</p>"
       << "<div class=\"mining-block\">"
-      << "<h2>ASIC / Miner configuration</h2>"
+      << "<h2>ASIC configuration</h2>"
       << "<p><strong>POOL:</strong> <code>stratum+tcp://" << host << ":" << stratum << "</code></p>"
       << "<p><strong>USER:</strong> <code>Your_" << (net == "bitcoin" ? "BTC" : net == "bitcoincash" ? "BCH" : net == "digibyte" ? "DGB" : net == "dash" ? "DASH" : "LTC") << "_PayoutAddress</code></p>"
-      << "<p><strong>PASSWORD:</strong> <code>x</code> or <code>111</code></p>";
+      << "<p><strong>PASSWORD:</strong> <code>111</code></p>";
     if (!httpWebRootPrefix().empty()) {
         const char* scheme = (host == "p2pool.ru" || host == "www.p2pool.ru") ? "https" : "http";
         o << "<p style=\"font-size:0.8rem;margin-top:0.35rem;color:var(--muted)\"><strong>Веб-интерфейс:</strong> <code>" << scheme << "://" << host << httpWebRootPrefix()
@@ -960,15 +956,20 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       << "</div>"
       << "<div class=\"status-block\"><h2>Status</h2>"
       << "<table class=\"card\"><tbody>"
-      << "<tr><td>Full node sync</td><td>" << (s.daemon_synced ? "<span style=\"color:var(--green)\">OK (IBD завершён)</span>" : "<span style=\"color:var(--yellow)\">Синхронизация…</span>") << "</td></tr>"
-      << "<tr><td><span class=\"live\"></span>Block height</td><td>" << s.block_height << "</td></tr>"
-      << "<tr><td>Job ID</td><td>" << s.job_id << "</td></tr>"
-      << "<tr><td>Node peers</td><td>in " << s.p2p_peers_in << " / out " << s.p2p_peers_out << "</td></tr>"
-      << "<tr><td><strong>Node fee / donation</strong></td><td><strong>" << static_cast<int>(s.node_fee_pct) << "% / " << static_cast<int>(s.node_donation_pct) << "%</strong></td></tr>"
-      << "<tr><td>Node uptime</td><td>" << formatUptime(s.uptime_sec) << "</td></tr>"
-      << "<tr><td>Protocol version</td><td>" << s.protocol_version << "</td></tr>"
-      << "<tr><td>Pool hashrate (this node, est.)</td><td>" << formatHashrateHs(s.pool_hashrate_hs_est) << "</td></tr>"
-      << "<tr><td>Global pool rate (sharechain)</td><td>";
+      << "<tr><td>Local rate</td><td>";
+    if (sum_workers_hashrate_hs > 0.0) {
+        o << formatHashrateHs(sum_workers_hashrate_hs)
+          << " <span style=\"color:var(--muted)\">(DOA: rejected " << s.stratum_rejected_shares_total << ")</span>";
+    } else if (s.pool_hashrate_hs_est > 0.0 && std::isfinite(s.pool_hashrate_hs_est)) {
+        o << formatHashrateHs(s.pool_hashrate_hs_est)
+          << " <span style=\"color:var(--muted)\">(DOA: rejected " << s.stratum_rejected_shares_total << ", estimate)</span>";
+    } else {
+        o << "—";
+    }
+    o << "</td></tr>"
+      << "<tr><td>Shares</td><td>accepted " << s.stratum_accepted_shares_total << " (DOA/rejected "
+      << s.stratum_rejected_shares_total << ")</td></tr>"
+      << "<tr><td>Global pool rate</td><td>";
     if (s.sharechain_global_pool_hashrate_hs >= 0.0 && std::isfinite(s.sharechain_global_pool_hashrate_hs) &&
         s.sharechain_global_pool_hashrate_hs > 0.0) {
         const double doa_pct = (s.sharechain_global_doa_frac >= 0.0 && std::isfinite(s.sharechain_global_doa_frac))
@@ -983,33 +984,29 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
              "локальном трекере и P2P sharechain)</span>";
     }
     o << "</td></tr>"
-      << "<tr><td>Total pool hashrate (same estimate)</td><td>" << formatHashrateHs(s.pool_hashrate_hs_est) << "</td></tr>"
-      << "<tr><td>Workers total hashrate (sum of miners table)</td><td>";
-    if (sum_workers_hashrate_hs > 0.0) {
-        o << formatHashrateHs(sum_workers_hashrate_hs);
-    } else if (s.pool_hashrate_hs_est > 0.0 && std::isfinite(s.pool_hashrate_hs_est)) {
-        o << formatHashrateHs(s.pool_hashrate_hs_est)
-          << " <span style=\"color:var(--muted)\">(same as pool until per-worker hashrate)</span>";
-    } else {
-        o << "—";
-    }
-    o << "</td></tr>"
-      << "<tr><td>Blockchain network hashrate (RPC)</td><td>"
+      << "<tr><td>network hashrate (estimate)</td><td>"
       << (s.chain_network_hashrate_hs >= 0.0 && std::isfinite(s.chain_network_hashrate_hs)
-              ? formatHashrateHs(s.chain_network_hashrate_hs) + " <span style=\"color:var(--muted)\">(getnetworkhashps)</span>"
-              : "<span style=\"color:var(--muted)\">— (RPC method missing or error)</span>")
+              ? formatHashrateHs(s.chain_network_hashrate_hs)
+              : "<span style=\"color:var(--muted)\">—</span>")
       << "</td></tr>"
-      << "<tr><td>Vardiff</td><td>" << (s.vardiff_enabled ? "on" : "off") << " · target ~" << static_cast<int>(s.vardiff_target_sec) << "s between shares</td></tr>"
-      << "<tr><td>Stratum shares (this process)</td><td>accepted " << s.stratum_accepted_shares_total << ", rejected "
-      << s.stratum_rejected_shares_total << " <span style=\"color:var(--muted)\">(не равно шарам P2P sharechain ниже)</span></td></tr>"
-      << "<tr><td>Client ping</td><td><span id=\"clientPing\">measuring…</span> "
-      << "<button id=\"clientPingBtn\" style=\"margin-left:0.5rem;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:0.15rem 0.45rem;cursor:pointer\">Measure now</button></td></tr>"
-      << "<tr><td>Coinbase (template)</td><td>"
+      << "<tr><td>Network block difficulty</td><td>—</td></tr>"
+      << "<tr><td>Share difficulty (pool minimum)</td><td>" << s.stratum_share_difficulty
+      << (s.vardiff_enabled ? " <span style=\"color:var(--muted)\">(vardiff)</span>" : "") << "</td></tr>"
+      << "<tr><td>Current block value</td><td>"
       << (s.coinbase_value_sats > 0
-              ? formatPayoutFromSats(static_cast<double>(s.coinbase_value_sats), s.network_name) + " total block reward"
+              ? formatPayoutFromSats(static_cast<double>(s.coinbase_value_sats), s.network_name)
               : "—")
       << "</td></tr>"
-      << "<tr><td>p2pool-cc</td><td>0.1.0</td></tr>"
+      << "<tr><td>Expected time to share (this node)</td><td>"
+      << (s.vardiff_target_sec > 0.0 ? ("~" + std::to_string(static_cast<int>(s.vardiff_target_sec)) + " s") : "—")
+      << "</td></tr>"
+      << "<tr><td>Node peers</td><td>" << s.p2p_peers_out << " out / " << s.p2p_peers_in << " in"
+      << " <span style=\"color:var(--muted)\">/ Expected time to block (pool): —</span></td></tr>"
+      << "<tr><td>Node fee / donation</td><td>" << static_cast<int>(s.node_fee_pct) << "% / " << static_cast<int>(s.node_donation_pct) << "%</td></tr>"
+      << "<tr><td>Node uptime</td><td>" << formatUptime(s.uptime_sec) << "</td></tr>"
+      << "<tr><td>Node p2pool version / protocol</td><td>p2pool-cc 0.1.0 / " << s.protocol_version << "</td></tr>"
+      << "<tr><td>Client ping</td><td><span id=\"clientPing\">measuring…</span> "
+      << "<button id=\"clientPingBtn\" style=\"margin-left:0.5rem;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:0.15rem 0.45rem;cursor:pointer\">Measure now</button></td></tr>"
       << "</tbody></table>"
       << "<p id=\"clientPingHistory\" style=\"font-size:0.78rem;color:var(--muted);margin:0.4rem 0 0 0\">Ping history: —</p>"
       << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.75rem;margin-bottom:0\">Pool commission " << static_cast<int>(s.node_fee_pct) << "%. Decentralized PPS in sharechain.</p>"
@@ -1093,30 +1090,9 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       o << "</tbody></table>";
     }
     o << "</div>";
-    o << "<div class=\"miners-block\"><h2>Sharechain miners (P2P, this node)</h2>"
-      << "<p style=\"font-size:0.8rem;color:var(--muted);margin:0 0 0.5rem 0\">Окна 15m / 1h / 24h: оценка по шарам в локальном трекере (Σ difficulty×2³² / Δt, difficulty из compact bits шары). "
-         "DOA (stale 254) не учитываются. JSON: <a href=\"" << webAbs("/debug/miners") << "\" style=\"color:var(--accent)\">/debug/miners</a></p>";
-    if (s.sharechain_miner_rows.empty()) {
-        o << "<p class=\"miners-empty\">Нет строк — мало шар за 24h или не удалось извлечь pubkey из share_data.</p>";
-    } else {
-        o << "<table class=\"miners-table\"><thead><tr><th>Address</th><th>15m</th><th>1h</th><th>24h</th><th>Shares (24h)</th></tr></thead><tbody>";
-        for (const auto& row : s.sharechain_miner_rows) {
-            o << "<tr><td class=\"addr\">";
-            if (row.address.size() >= 7 && row.address.compare(0, 7, "script:") == 0)
-                o << "<span class=\"hash\">" << row.address_short << "</span>";
-            else
-                o << "<a href=\"" << explorer_base << row.address << "\" target=\"_blank\" rel=\"noopener\">" << row.address_short
-                  << "</a>";
-            o << "</td><td>" << formatHashrateHs(row.hashrate_15m_hs) << "</td><td>" << formatHashrateHs(row.hashrate_1h_hs)
-              << "</td><td>" << formatHashrateHs(row.hashrate_24h_hs) << "</td><td>" << row.shares_seen_24h << "</td></tr>";
-        }
-        o << "</tbody></table>";
-    }
-    o << "</div>";
     const std::string block_explorer = explorerBlockPrefix(net);
     // Только блоки p2pool (P2P + найденные на этой ноде)
     const size_t nb_show = std::min(s.recent_blocks.size(), kMainPageRecentBlocks);
-    const size_t ns_show = std::min(s.recent_shares.size(), kMainPageRecentShares);
     o << "<div class=\"recent-blocks-block\"><h2>Последние блоки в сети p2pool</h2>"
       << "<p style=\"font-size:0.8rem;color:var(--muted);margin:0 0 0.75rem\">До "
       << kMainPageRecentBlocks << " последних: находки по P2P и принятые этим пулом в блокчейн. Всего в журнале за 7 дней: "
@@ -1129,21 +1105,6 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
         const auto& b = s.recent_blocks[i];
         o << "<tr><td>" << (b.height > 0 ? std::to_string(b.height) : "—") << "</td><td class=\"hash\"><a href=\""
           << block_explorer << b.hash_hex << "\" target=\"_blank\" rel=\"noopener\">" << b.hash_hex << "</a></td><td>" << b.when << "</td></tr>";
-      }
-    }
-    o << "</tbody></table></div>"
-      << "<div class=\"recent-blocks-block\"><h2>Общий sharechain p2pool за последний час (P2P)</h2>"
-      << "<p style=\"font-size:0.8rem;color:var(--muted);margin:0 0 0.75rem\">До "
-      << kMainPageRecentShares << " последних шар из P2P. Всего за последний час: " << s.recent_shares.size()
-      << ". Для Bitcoin Cash / Dash локальные Stratum-решения в эту таблицу не попадают (см. Stratum shares в Status); "
-      << "на BTC/LTC — после сборки p2pool-job в цепочку.</p>"
-      << "<table><thead><tr><th>Хэш шары</th><th>Когда</th></tr></thead><tbody>";
-    if (ns_show == 0) {
-      o << "<tr><td class=\"hash\">—</td><td>—</td></tr>";
-    } else {
-      for (size_t i = 0; i < ns_show; ++i) {
-        const auto& sh = s.recent_shares[i];
-        o << "<tr><td class=\"hash\"><a href=\"" << webAbs("/static/classic/share.html") << "#" << sh.hash_hex << "\">" << sh.hash_hex << "</a></td><td>" << sh.when << "</td></tr>";
       }
     }
     o << "</tbody></table></div>"

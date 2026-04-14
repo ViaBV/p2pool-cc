@@ -49,6 +49,8 @@ static void printUsage(const char* prog) {
     std::cerr << "  --vardiff-max N         Maximum vardiff for a session (overrides P2POOL_VARDIFF_MAX)\n";
     std::cerr << "  --vardiff-force-start-diff N  Force minimum session start difficulty (overrides P2POOL_VARDIFF_FORCE_START_DIFF)\n";
     std::cerr << "  Env: P2POOL_STRATUM_MSG=1  Verbose Stratum (connect, authorize, submit, difficulty, P2Pool wire)\n";
+    std::cerr << "  Env: P2POOL_BLOCK_LOG=1  Log [BLOCK] Block found in P2P share! / Stratum (hash, height, block_target)\n";
+    std::cerr << "  Env: P2POOL_PAYOUT_LOG=1  Log [PAYOUT] PPLNS window: depth=…, max_shares=…, participants=…\n";
     std::cerr << "  Env: P2POOL_P2P_MSG=1 | P2POOL_P2P_SHARE_DETAIL=1  P2P frame hex / [P2P IN|OUT] shares wire diagnostics\n";
     std::cerr << "  Env: P2POOL_P2P_PEER_DIAG=1  Per-peer [P2P] connect / handshake / share send lines\n";
     std::cerr << "  Env: P2POOL_VALIDATE_PYTHON=1  [VALIDATE] blocks for peers detected as Python p2pool\n";
@@ -235,6 +237,12 @@ int main(int argc, char* argv[]) {
         }
         if (meets_block) {
             bool ok = rpc.submitBlock(block_hex);
+            if (const char* bl = std::getenv("P2POOL_BLOCK_LOG");
+                bl && bl[0] == '1' && (bl[1] == '\0' || bl[1] == ' ')) {
+                std::cerr << "[BLOCK] Block found via Stratum! submitBlock=" << (ok ? "accepted" : "rejected")
+                          << " worker=\"" << worker << "\" job_id=" << job.job_id << " template_nbits=0x" << std::hex
+                          << job.nbits << std::dec << '\n';
+            }
             if (ok) {
                 std::cout << "Block submitted! worker=" << worker << std::endl;
                 int height = static_cast<int>(strtol(job.job_id.c_str(), nullptr, 16));
@@ -257,21 +265,23 @@ int main(int argc, char* argv[]) {
             std::cout << "[DIAG] STRATUM path: tracker->add returned " << (added ? "true" : "false") << std::endl;
             auto hh = share_header_hash_from_wire(wire->data(), wire->size(), net->identifier.data(),
                                                    net->p2pool_segwit_activation_version);
+            uint256_t share_key{};
             if (hh.size() == 32) {
-                std::string sh_hex;
-                for (int j = 31; j >= 0; --j) {
-                    char b[4];
-                    std::snprintf(b, sizeof(b), "%02x", hh[static_cast<size_t>(j)]);
-                    sh_hex += b;
-                }
-                recent_data.addShare(sh_hex);
-                recent_data.addMySubmittedShare(sh_hex);
-                if (stratum_msg)
+                memcpy(share_key.data(), hh.data(), 32);
+            } else {
+                share_key = sha256d(wire->data(), wire->size());
+            }
+            const std::string sh_hex = uint256_to_hex(share_key);
+            recent_data.addShare(sh_hex);
+            recent_data.addMySubmittedShare(sh_hex);
+            if (stratum_msg) {
+                if (hh.size() == 32)
                     std::cerr << "[STRATUM] P2Pool share wire built; tracker_->add + broadcast. share_hash=" << sh_hex
                               << std::endl;
-            } else if (stratum_msg) {
-                std::cerr << "[STRATUM] P2Pool share wire stored but canonical header hash unavailable (fallback key); "
-                             "still broadcasting wire to peers.\n";
+                else
+                    std::cerr << "[STRATUM] P2Pool share wire built; canonical header hash unavailable — using wire "
+                                 "digest for UI/My shares; share_hash="
+                              << sh_hex << " tracker_add=" << (added ? "true" : "false") << '\n';
             }
             const uint32_t peers_total = p2p.peerCount();
             const uint32_t peers_in = p2p.peerCountIn();

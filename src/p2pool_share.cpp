@@ -486,6 +486,30 @@ static uint256_t ref_hash_bytes(const uint8_t* ident8, const std::vector<uint8_t
 
 } // namespace
 
+/**
+ * Consecutive shares backward from cur that exist in the tracker (same traversal as PPLNS payout loops).
+ * Parent pointers can reference missing ancestors; counting only stored shares fixes max_shares vs payout walk.
+ */
+static int sharechain_stored_depth_backward(const ShareTracker& tracker, uint256_t cur) {
+    int d = 0;
+    for (;;) {
+        if (uint256_is_zero(cur)) break;
+        StoredShare sw;
+        if (!tracker.get(cur, sw)) break;
+        ++d;
+        uint256_t p{};
+        if (!tracker.get_parent(cur, p)) break;
+        if (uint256_is_zero(p)) break;
+        cur = p;
+    }
+    return d;
+}
+
+static bool payout_diag_log_enabled() {
+    const char* e = std::getenv("P2POOL_PAYOUT_LOG");
+    return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
+}
+
 std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net, const WorkConfig& wc,
                                            ShareTracker& tracker, double* out_rpc_ms) {
     if (!net) return std::nullopt;
@@ -524,16 +548,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     uint256_t prev_share_hash{};
     if (best.has_value()) prev_share_hash = *best;
 
-    int height = 0;
-    {
-        uint256_t w = prev_share_hash;
-        while (!uint256_all_zero(w)) {
-            ++height;
-            uint256_t p;
-            if (!tracker.get_parent(w, p)) break;
-            w = p;
-        }
-    }
+    int height = best.has_value() ? sharechain_stored_depth_backward(tracker, *best) : 0;
 
     uint256_t start_w = {};
     if (best.has_value()) {
@@ -1149,7 +1164,7 @@ static std::map<std::string, double> get_current_payouts_coins_simple(const Shar
     std::map<std::string, double> acc;
     double total_w = 0.0;
     for (int i = 0; i < max_shares; ++i) {
-        if (uint256_all_zero(cur)) break;
+        if (uint256_is_zero(cur)) break;
         StoredShare sw;
         if (!tracker.get(cur, sw)) break;
         uint32_t sbits = 0;
@@ -1177,6 +1192,11 @@ static std::map<std::string, double> get_current_payouts_coins_simple(const Shar
     if (total_w <= 0.0) return out;
     const double coin = static_cast<double>(subsidy_sats) / 1e8;
     for (const auto& pr : acc) out[pr.first] = (pr.second / total_w) * coin;
+    if (payout_diag_log_enabled() && !out.empty()) {
+        const int depth = sharechain_stored_depth_backward(tracker, *best_opt);
+        std::cerr << "[PAYOUT] PPLNS window: depth=" << depth << ", max_shares=" << max_shares << ", participants=" << out.size()
+                  << " (simple)\n";
+    }
     return out;
 }
 
@@ -1186,7 +1206,7 @@ double sharechain_sum_bitcoin_difficulty_last_n(const ShareTracker& tracker, con
     uint256_t cur = *best_opt;
     double sum = 0.0;
     for (int i = 0; i < max_shares; ++i) {
-        if (uint256_all_zero(cur)) break;
+        if (uint256_is_zero(cur)) break;
         StoredShare sw;
         if (!tracker.get(cur, sw)) break;
         uint32_t sbits = 0;
@@ -1214,16 +1234,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     if (!net || !best_opt.has_value() || subsidy_sats <= 0 || chain_bits_compact == 0) return out;
 
     const uint256_t best = *best_opt;
-    int height = 0;
-    {
-        uint256_t w = best;
-        while (!uint256_all_zero(w)) {
-            ++height;
-            uint256_t p{};
-            if (!tracker.get_parent(w, p)) break;
-            w = p;
-        }
-    }
+    const int height = sharechain_stored_depth_backward(tracker, best);
     if (height <= 0) return out;
 
     const int rcl = static_cast<int>(net->p2pool.real_chain_length);
@@ -1251,7 +1262,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
 
     uint256_t cur = best;
     for (int i = 0; i < max_shares; ++i) {
-        if (uint256_all_zero(cur)) break;
+        if (uint256_is_zero(cur)) break;
         StoredShare sw;
         if (!tracker.get(cur, sw)) break;
         uint32_t sbits = 0;
@@ -1352,6 +1363,11 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     const int64_t remainder = subsidy_sats - paid_sum;
     if (remainder != 0) out[don_key] = static_cast<double>(remainder) / 1e8;
 
+    if (payout_diag_log_enabled() && !out.empty()) {
+        std::cerr << "[PAYOUT] PPLNS window: depth=" << height << ", max_shares=" << max_shares << ", participants=" << out.size()
+                  << '\n';
+    }
+
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
     return out;
@@ -1364,15 +1380,7 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
     if (!net || !best_opt.has_value()) return out;
 
     const uint256_t best = *best_opt;
-    int height = 0;
-    for (uint256_t w = best;;) {
-        if (uint256_is_zero(w)) break;
-        ++height;
-        uint256_t p{};
-        if (!tracker.get_parent(w, p)) break;
-        if (uint256_is_zero(p)) break;
-        w = p;
-    }
+    const int height = sharechain_stored_depth_backward(tracker, best);
     if (height < 10) return out;
 
     const uint32_t sp = net->p2pool.share_period_sec ? net->p2pool.share_period_sec : 30u;
@@ -1384,6 +1392,8 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
     hashes.reserve(static_cast<size_t>(lookbehind));
     uint256_t cur = best;
     for (int i = 0; i < lookbehind; ++i) {
+        StoredShare sw;
+        if (!tracker.get(cur, sw)) break;
         hashes.push_back(cur);
         uint256_t p{};
         if (!tracker.get_parent(cur, p)) break;
