@@ -25,6 +25,10 @@ namespace p2pool {
 namespace {
 
 static constexpr double kHashPerShareUnitDefault = 4294967296.0;  // 2^32 (SHA256-style)
+static constexpr double kMaxDiffChangeRatio = 2.0;
+static constexpr size_t kRecentShareWindow = 5;
+static constexpr double kIgnoreIntervalOverSec = 60.0;
+static constexpr double kWeakMinerDefaultMaxDiff = 5242.0;
 
 static double hashPerShareUnit() {
     static double v = []() {
@@ -32,6 +36,16 @@ static double hashPerShareUnit() {
         if (!e || !*e) return kHashPerShareUnitDefault;
         const double x = std::atof(e);
         return (std::isfinite(x) && x > 0.0) ? x : kHashPerShareUnitDefault;
+    }();
+    return v;
+}
+
+static double weakMinerMaxDiffGuard() {
+    static double v = []() {
+        const char* e = std::getenv("P2POOL_VARDIFF_WEAK_MAX_DIFF");
+        if (!e || !*e) return kWeakMinerDefaultMaxDiff;
+        const double x = std::atof(e);
+        return (std::isfinite(x) && x > 0.0) ? x : kWeakMinerDefaultMaxDiff;
     }();
     return v;
 }
@@ -594,23 +608,27 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
         st.accepted_submit_count += 1;
         st.last_difficulty = diff_used;
         double dt = -1.0;
+        bool ignored_long_interval = false;
         if (st.has_last_share) {
             dt = std::chrono::duration<double>(now - st.last_share_time).count();
             if (min_dt_sec > 0.0 && dt < min_dt_sec) dt = min_dt_sec;
             const double floor_sec = emaIntervalFloorSec();
             if (dt < floor_sec) dt = floor_sec;
-            if (dt > 0.0 && dt < 7200.0) {
-                if (st.ema_interval_sec <= 0.0)
-                    st.ema_interval_sec = dt;
-                else
-                    st.ema_interval_sec = 0.35 * dt + 0.65 * st.ema_interval_sec;
+            if (dt > 0.0 && dt <= kIgnoreIntervalOverSec) {
+                st.recent_share_times_sec.push_back(dt);
+                while (st.recent_share_times_sec.size() > kRecentShareWindow)
+                    st.recent_share_times_sec.pop_front();
+                double sum = 0.0;
+                for (double v : st.recent_share_times_sec) sum += v;
+                st.ema_interval_sec = sum / static_cast<double>(st.recent_share_times_sec.size());
+            } else if (dt > kIgnoreIntervalOverSec) {
+                ignored_long_interval = true;
             }
         } else {
             st.has_last_share = true;
         }
         st.last_share_time = now;
-        std::cout << "[VARDIAG] Share accepted: time_since_last=" << dt
-                  << "s, current_diff=" << fd_difficulty_[client_fd] << std::endl;
+        const double current_diff = fd_difficulty_[client_fd];
 
         {
             std::ostringstream o;
@@ -633,25 +651,77 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
                 const double up_threshold = 0.65 - std::min(0.20, rej_frac * 0.30);
                 const double down_threshold = 1.70 + std::min(0.80, rej_frac * 1.10);
                 const double max_step = (rej_frac > 0.25) ? 0.12 : 0.18;
+                const double adaptive_max_diff = std::min(vardiff_max_diff_, weakMinerMaxDiffGuard());
+                const double min_allowed = std::max(vardiff_min_diff_ > 0.0 ? vardiff_min_diff_ : 1.0, 1.0);
+                std::string reason = "stable";
                 if (ratio < up_threshold) {
                     const double sev = std::min(1.0, (up_threshold - ratio) / std::max(0.05, up_threshold));
                     const double step = std::min(max_step, 0.06 + sev * 0.20);
-                    d = std::min(d * (1.0 + step), vardiff_max_diff_);
+                    d = std::min(d * (1.0 + step), adaptive_max_diff);
+                    reason = "shares_too_fast";
                 } else if (ratio > down_threshold) {
                     const double sev = std::min(1.0, (ratio - down_threshold) / std::max(0.10, down_threshold));
                     const double step = std::min(max_step, 0.06 + sev * 0.20);
-                    d = std::max(d * (1.0 - step), vardiff_min_diff_);
+                    d = std::max(d * (1.0 - step), min_allowed);
+                    reason = "shares_too_slow";
+                } else if (ignored_long_interval) {
+                    reason = "interval_gt_60s_ignored";
                 }
+
+                // Hard cap step-by-step oscillation: no more than 2x up/down per recalculation.
+                const double max_up = old_d * kMaxDiffChangeRatio;
+                const double max_down = old_d / kMaxDiffChangeRatio;
+                if (d > max_up) {
+                    d = max_up;
+                    reason += "|step_capped_up";
+                }
+                if (d < max_down) {
+                    d = max_down;
+                    reason += "|step_capped_down";
+                }
+                if (d > adaptive_max_diff) {
+                    d = adaptive_max_diff;
+                    reason += "|weak_max_guard";
+                }
+                if (d < min_allowed) {
+                    d = min_allowed;
+                    reason += "|min_guard";
+                }
+
                 if (std::abs(old_d - d) > 1e-9 * std::max(1.0, old_d)) {
                     d = clampDifficultyForCompatibility(d);
-                    const char* reason = (ratio < 1.0) ? "shares_too_fast" : "shares_too_slow";
                     std::cout << "[VARDIAG] Recalculating difficulty: old=" << old_d
                               << ", new=" << d << ", reason=" << reason
                               << ", ema_interval=" << ema << "s, target_interval=" << target
                               << "s, ratio=" << ratio << ", rej_frac=" << rej_frac << std::endl;
                     new_d = d;
+                } else {
+                    std::cout << "[VARDIAG] Share accepted: time_since_last=" << dt
+                              << "s, current_diff=" << current_diff
+                              << ", new_diff=" << d
+                              << ", reason=no_change"
+                              << ", avg_time=" << ema
+                              << ", samples=" << st.recent_share_times_sec.size()
+                              << std::endl;
                 }
             }
+        }
+        if (new_d > 0.0) {
+            std::cout << "[VARDIAG] Share accepted: time_since_last=" << dt
+                      << "s, current_diff=" << current_diff
+                      << ", new_diff=" << new_d
+                      << ", reason=diff_updated"
+                      << ", avg_time=" << st.ema_interval_sec
+                      << ", samples=" << st.recent_share_times_sec.size()
+                      << std::endl;
+        } else if (ignored_long_interval) {
+            std::cout << "[VARDIAG] Share accepted: time_since_last=" << dt
+                      << "s, current_diff=" << current_diff
+                      << ", new_diff=" << current_diff
+                      << ", reason=interval_gt_60s_ignored"
+                      << ", avg_time=" << st.ema_interval_sec
+                      << ", samples=" << st.recent_share_times_sec.size()
+                      << std::endl;
         }
     }
     if (new_d > 0.0)

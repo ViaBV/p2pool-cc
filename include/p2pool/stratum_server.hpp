@@ -12,6 +12,7 @@
 #include <mutex>
 #include <cstdint>
 #include <vector>
+#include <deque>
 #include <optional>
 #include <chrono>
 
@@ -145,6 +146,7 @@ private:
     std::unordered_map<int, bool> fd_fixed_diff_;
     struct FdStat {
         double ema_interval_sec = 0;
+        std::deque<double> recent_share_times_sec;
         std::chrono::steady_clock::time_point last_share_time{};
         bool has_last_share = false;
         double last_difficulty = 1.0;
