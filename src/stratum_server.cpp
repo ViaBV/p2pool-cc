@@ -130,6 +130,21 @@ static bool stratumMsgEnabled() {
     return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
 }
 
+static bool parseFixedDiffHint(const std::string& text, double& out_diff) {
+    // Supported compact hint format: "address+1024" or "...+2048.5"
+    const size_t plus = text.rfind('+');
+    if (plus == std::string::npos || plus + 1 >= text.size()) return false;
+    std::string tail = text.substr(plus + 1);
+    for (char c : tail) {
+        if ((c >= '0' && c <= '9') || c == '.') continue;
+        return false;
+    }
+    const double d = std::atof(tail.c_str());
+    if (!(d > 0.0) || !std::isfinite(d)) return false;
+    out_diff = d;
+    return true;
+}
+
 /** IPv4 peer label for logs (Stratum TCP). */
 static std::string stratumPeerLabel(int fd) {
     sockaddr_in sa{};
@@ -167,10 +182,16 @@ StratumServer::StratumServer(uint16_t port, SubmitHandler handler, double share_
         vardiff_min_diff_ = std::max(share_difficulty_ * 0.01, 1e-6);
     if (const char* t = std::getenv("P2POOL_VARDIFF_MAX"))
         vardiff_max_diff_ = std::max(std::max(share_difficulty_, vardiff_min_diff_), std::atof(t));
+    if (const char* t = std::getenv("P2POOL_VARDIFF_MAX_FOR_MRR")) {
+        const double v = std::atof(t);
+        if (std::isfinite(v) && v > 0.0) vardiff_max_for_mrr_ = v;
+    }
     if (const char* t = std::getenv("P2POOL_VARDIFF_FORCE_START_DIFF"))
         vardiff_force_start_diff_ = std::max(0.0, std::atof(t));
     if (vardiff_force_start_diff_ > 0.0 && vardiff_force_start_diff_ > vardiff_max_diff_)
         vardiff_max_diff_ = vardiff_force_start_diff_;
+    vardiff_max_diff_ = std::min(vardiff_max_diff_, vardiff_max_for_mrr_);
+    share_difficulty_ = clampDifficultyForCompatibility(share_difficulty_);
 }
 
 void StratumServer::setJob(const StratumJob& job) {
@@ -271,6 +292,7 @@ void StratumServer::cleanupSession(int client_fd) {
     subscribed_fds_.erase(client_fd);
     fd_extranonce1_.erase(client_fd);
     fd_difficulty_.erase(client_fd);
+    fd_fixed_diff_.erase(client_fd);
     fd_stat_.erase(client_fd);
 }
 
@@ -366,12 +388,20 @@ std::string StratumServer::processRequest(int client_fd, const std::string& line
                 fd_to_worker_[client_fd] = user;
                 if (fd_difficulty_.find(client_fd) == fd_difficulty_.end())
                     fd_difficulty_[client_fd] = share_difficulty_;
+                bool fixed_diff_session = false;
+                double fixed_hint = 0.0;
+                if (parseFixedDiffHint(user, fixed_hint) || parseFixedDiffHint(pass, fixed_hint)) {
+                    fd_difficulty_[client_fd] = clampDifficultyForCompatibility(fixed_hint);
+                    fixed_diff_session = true;
+                }
                 if (vardiff_force_start_diff_ > 0.0 && fd_difficulty_[client_fd] < vardiff_force_start_diff_) {
                     fd_difficulty_[client_fd] = vardiff_force_start_diff_;
                     std::cout << "[VARDIAG] Recalculating difficulty: old=" << share_difficulty_
                               << ", new=" << fd_difficulty_[client_fd]
                               << ", reason=force_start_diff_on_authorize" << std::endl;
                 }
+                fd_difficulty_[client_fd] = clampDifficultyForCompatibility(fd_difficulty_[client_fd]);
+                fd_fixed_diff_[client_fd] = fixed_diff_session;
                 auto it = fd_difficulty_.find(client_fd);
                 if (it != fd_difficulty_.end()) diff = it->second;
             }
@@ -379,7 +409,13 @@ std::string StratumServer::processRequest(int client_fd, const std::string& line
                 const auto su = splitStratumUser(user);
                 std::cerr << "[STRATUM] Miner authorized: USER=\"" << user << "\" (len=" << user.size()
                           << ") address_base_len=" << su.address_base.size() << " worker_label=\"" << su.worker_label
-                          << "\" pass_len=" << pass.size() << " session_difficulty=" << diff << std::endl;
+                          << "\" pass_len=" << pass.size() << " session_difficulty=" << diff;
+                {
+                    std::lock_guard<std::mutex> lock(session_mutex_);
+                    auto fi = fd_fixed_diff_.find(client_fd);
+                    if (fi != fd_fixed_diff_.end() && fi->second) std::cerr << " fixed_diff=1";
+                }
+                std::cerr << std::endl;
             }
             response["result"] = true;
             std::string extra;
@@ -439,7 +475,8 @@ std::string StratumServer::handleSubscribe(int client_fd) {
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
         fd_extranonce1_[client_fd] = en1;
-        fd_difficulty_[client_fd] = share_difficulty_;
+        fd_difficulty_[client_fd] = clampDifficultyForCompatibility(share_difficulty_);
+        fd_fixed_diff_[client_fd] = false;
         if (vardiff_force_start_diff_ > 0.0 && fd_difficulty_[client_fd] < vardiff_force_start_diff_) {
             std::cout << "[VARDIAG] Recalculating difficulty: old=" << fd_difficulty_[client_fd]
                       << ", new=" << vardiff_force_start_diff_
@@ -583,6 +620,8 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
 
         if (vardiff_enabled_) {
             double& d = fd_difficulty_[client_fd];
+            const bool fixed_session = fd_fixed_diff_[client_fd];
+            if (fixed_session) return;
             double ema = st.ema_interval_sec;
             double target = vardiff_target_interval_sec_;
             if (ema > 0.0) {
@@ -604,6 +643,7 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
                     d = std::max(d * (1.0 - step), vardiff_min_diff_);
                 }
                 if (std::abs(old_d - d) > 1e-9 * std::max(1.0, old_d)) {
+                    d = clampDifficultyForCompatibility(d);
                     const char* reason = (ratio < 1.0) ? "shares_too_fast" : "shares_too_slow";
                     std::cout << "[VARDIAG] Recalculating difficulty: old=" << old_d
                               << ", new=" << d << ", reason=" << reason
@@ -616,6 +656,15 @@ void StratumServer::recordAcceptedShare(int client_fd, const std::string& worker
     }
     if (new_d > 0.0)
         sendDifficultyToFd(client_fd, new_d);
+}
+
+double StratumServer::clampDifficultyForCompatibility(double difficulty) const {
+    if (!std::isfinite(difficulty) || difficulty <= 0.0) return 1.0;
+    double d = difficulty;
+    if (d > vardiff_max_for_mrr_) d = vardiff_max_for_mrr_;
+    if (d > vardiff_max_diff_) d = vardiff_max_diff_;
+    if (d < vardiff_min_diff_ && vardiff_min_diff_ > 0.0) d = vardiff_min_diff_;
+    return d;
 }
 
 bool StratumServer::handleSubmit(int client_fd, const std::string& worker, const std::string& job_id,

@@ -104,6 +104,15 @@ static bool stratum_msg_env() {
     return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
 }
 
+static size_t max_coinbase_outputs_limit() {
+    const char* e = std::getenv("P2POOL_MAX_COINBASE_OUTPUTS");
+    if (!e || !*e) return 0;
+    const long long v = std::atoll(e);
+    if (v <= 0) return 0;
+    if (v > 10000) return 10000;
+    return static_cast<size_t>(v);
+}
+
 static void putLE32(std::vector<uint8_t>& o, uint32_t v) {
     o.push_back(v & 0xff);
     o.push_back((v >> 8) & 0xff);
@@ -727,6 +736,27 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
         return a < b;
     });
     if (dests.size() > 4000) dests.erase(dests.begin(), dests.end() - 4000);
+    const size_t max_cb_outputs = max_coinbase_outputs_limit();
+    if (max_cb_outputs > 0 && dests.size() > max_cb_outputs) {
+        const size_t before = dests.size();
+        std::sort(dests.begin(), dests.end(), [&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+            return amounts[a] > amounts[b];
+        });
+        int64_t trimmed_sum = 0;
+        for (size_t i = max_cb_outputs; i < dests.size(); ++i) trimmed_sum += amounts[dests[i]];
+        dests.resize(max_cb_outputs);
+        amounts[don_script] += trimmed_sum;
+        bool has_donation_out = false;
+        for (const auto& d : dests) {
+            if (d == don_script) {
+                has_donation_out = true;
+                break;
+            }
+        }
+        if (!has_donation_out && !dests.empty()) dests.back() = don_script;
+        std::cerr << "[WARN] Coinbase outputs truncated from " << before << " to " << max_cb_outputs
+                  << " to satisfy ASIC limits.\n";
+    }
 
     std::map<uint256_t, std::pair<uint64_t, uint64_t>> tx_hash_to_this;
     {

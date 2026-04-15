@@ -30,10 +30,23 @@ StratumUserSplit splitStratumUser(const std::string& user) {
     r.full = user;
     r.address_base = user;
     r.worker_label.clear();
-    const size_t dot = user.find('.');
+    std::string normalized = user;
+    const size_t plus = normalized.rfind('+');
+    if (plus != std::string::npos && plus + 1 < normalized.size()) {
+        bool numeric = true;
+        for (size_t i = plus + 1; i < normalized.size(); ++i) {
+            const char c = normalized[i];
+            if ((c >= '0' && c <= '9') || c == '.') continue;
+            numeric = false;
+            break;
+        }
+        if (numeric) normalized = normalized.substr(0, plus);
+    }
+    r.address_base = normalized;
+    const size_t dot = normalized.find('.');
     if (dot == std::string::npos || dot == 0) return r;
-    std::string base = user.substr(0, dot);
-    std::string w = user.substr(dot + 1);
+    std::string base = normalized.substr(0, dot);
+    std::string w = normalized.substr(dot + 1);
     if (w.empty()) return r;
     if (!looksLikeWorkerSuffix(w)) return r;
     if (!plausibleAddressPrefix(base)) return r;

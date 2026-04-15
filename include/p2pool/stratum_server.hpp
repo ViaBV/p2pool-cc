@@ -111,6 +111,7 @@ private:
     std::string buildBlockHex(const StratumJob& job, const std::string& extranonce1_bin,
                               const std::string& extranonce2, const BlockHeader& header);
     void cleanupSession(int client_fd);
+    double clampDifficultyForCompatibility(double difficulty) const;
 
     /** Нижняя граница интервала между шарами для EMA и UI (защита от «фантомных» PH/s). */
     double emaIntervalFloorSec() const;
@@ -121,6 +122,7 @@ private:
     double vardiff_target_interval_sec_ = 15.0;
     double vardiff_min_diff_ = 0.0;
     double vardiff_max_diff_ = 500000.0;
+    double vardiff_max_for_mrr_ = 4000000.0;
     double vardiff_force_start_diff_ = 0.0;
     /** extranonce2 в subscribe / submit (hex = 2× байты); только 4 поддержано для p2pool share wire. */
     unsigned extranonce2_bytes_ = 4;
@@ -140,6 +142,7 @@ private:
     /** 4 байта extranonce1 на соединение (бинарно). */
     std::unordered_map<int, std::string> fd_extranonce1_;
     std::unordered_map<int, double> fd_difficulty_;
+    std::unordered_map<int, bool> fd_fixed_diff_;
     struct FdStat {
         double ema_interval_sec = 0;
         std::chrono::steady_clock::time_point last_share_time{};
