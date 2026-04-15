@@ -638,6 +638,7 @@ int main(int argc, char* argv[]) {
                                         stratum.getLastCoinbaseValueSats(), 1, pplns_window);
     });
     web.setDebugConfigJson([net, p2p_port, stratum_port]() { return build_debug_config_json(*net, p2p_port, stratum_port); });
+    web.warmupStatsCache();
 
     // Combined stratum+web listener on one port (like Python p2pool)
     std::atomic<bool> stop_combined{false};

@@ -7,6 +7,7 @@
 #include "p2pool/network_config.hpp"
 #include "p2pool/p2pool_job.hpp"
 #include "p2pool/crypto.hpp"
+#include "p2pool/profile.hpp"
 #include <openssl/bn.h>
 #include <sstream>
 #include <iomanip>
@@ -1325,6 +1326,7 @@ double sharechain_sum_bitcoin_difficulty_last_n(const ShareTracker& tracker, con
 std::map<std::string, double> get_current_payouts_coins(const ShareTracker& tracker, const std::optional<uint256_t>& best_opt,
                                                        uint32_t chain_bits_compact, int64_t subsidy_sats, const NetConfig* net,
                                                        int max_shares_cap) {
+    PROFILE_SCOPE("get_current_payouts_coins");
     std::map<std::string, double> out;
     if (!net || !best_opt.has_value() || subsidy_sats <= 0 || chain_bits_compact == 0) return out;
 
@@ -1550,6 +1552,7 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
 SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker& tracker,
                                                              const std::optional<uint256_t>& best_opt,
                                                              const NetConfig* net) {
+    PROFILE_SCOPE("estimate_sharechain_global_pool");
     SharechainGlobalPoolEstimate out;
     if (!net || !best_opt.has_value()) return out;
 
@@ -1632,14 +1635,38 @@ static double hashrateFromSamples(double sum_diff, int64_t ts_min, int64_t ts_ma
     return sum_diff * k2p32 / dt;
 }
 
+static int minerHashrateCacheTtlSec() {
+    if (const char* e = std::getenv("P2POOL_MINER_HASHRATE_CACHE_TTL_SEC")) {
+        const int v = std::atoi(e);
+        if (v >= 0 && v <= 300) return v;
+    }
+    return 10;
+}
+
 std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(const ShareTracker& tracker,
                                                                               const std::optional<uint256_t>& best_opt,
                                                                               const NetConfig* net) {
+    PROFILE_SCOPE("estimate_sharechain_miner_hashrates");
     std::vector<SharechainMinerHashrateRow> out;
     if (!net || !best_opt.has_value()) return out;
 
     const uint256_t best = *best_opt;
     if (uint256_is_zero(best)) return out;
+    const auto now_tp = std::chrono::steady_clock::now();
+    const int cache_ttl = minerHashrateCacheTtlSec();
+    static std::mutex cache_mu;
+    static bool cache_valid = false;
+    static uint256_t cache_best{};
+    static std::string cache_net;
+    static std::chrono::steady_clock::time_point cache_at{};
+    static std::vector<SharechainMinerHashrateRow> cache_rows;
+    if (cache_ttl > 0) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (cache_valid && cache_best == best && cache_net == net->name &&
+            std::chrono::duration_cast<std::chrono::seconds>(now_tp - cache_at).count() < cache_ttl) {
+            return cache_rows;
+        }
+    }
 
     struct Sample {
         int64_t ts;
@@ -1652,7 +1679,7 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
     const int64_t now = static_cast<int64_t>(::time(nullptr));
     const int64_t cutoff = now - 86400 - 180;
     constexpr size_t kMaxWalkHard = 200000;
-    size_t walk_limit = 24576;
+    size_t walk_limit = 4096;
     if (const char* e = std::getenv("P2POOL_MINER_HASHRATE_WALK_MAX")) {
         char* end = nullptr;
         const unsigned long v = std::strtoul(e, &end, 10);
@@ -1755,6 +1782,14 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
         for (size_t i = 0; i < out.size() && i < 20; ++i) {
             std::cerr << "[MINER_STATS]   " << out[i].address << ": hashrate_24h_hs=" << out[i].hashrate_24h_hs << '\n';
         }
+    }
+    if (cache_ttl > 0) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache_valid = true;
+        cache_best = best;
+        cache_net = net->name;
+        cache_at = std::chrono::steady_clock::now();
+        cache_rows = out;
     }
     return out;
 }

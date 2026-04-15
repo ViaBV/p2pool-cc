@@ -4,6 +4,7 @@
 #include <array>
 #include "p2pool/sha256_midstate.hpp"
 #include "p2pool/types.hpp"
+#include "p2pool/profile.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -761,6 +762,7 @@ bool ShareTracker::recomputeBestShareLocked() {
 }
 
 bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
+    PROFILE_SCOPE("ShareTracker::add");
     uint64_t wire_share_type = 0;
     {
         ReadCursor wr{wire, wire + wire_len};
@@ -796,8 +798,20 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
             }
         }
         if (!suppress_tip_recompute_) {
-            best_changed = recomputeBestShareLocked();
-            new_best = best_share_hash_;
+            bool fast_path_advanced_tip = false;
+            if (old_best.has_value() && meta_ok && meta.previous_share_hash == *old_best) {
+                // Common hot path under normal sync: new share extends current best tip.
+                best_share_hash_ = key;
+                std::memset(best_abswork_, 0, sizeof(best_abswork_));
+                if (meta.has_abswork) std::memcpy(best_abswork_, meta.abswork, sizeof(best_abswork_));
+                best_changed = true;
+                new_best = best_share_hash_;
+                fast_path_advanced_tip = true;
+            }
+            if (!fast_path_advanced_tip) {
+                best_changed = recomputeBestShareLocked();
+                new_best = best_share_hash_;
+            }
         } else {
             new_best = best_share_hash_;
             best_changed = (old_best != new_best);

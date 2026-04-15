@@ -4,6 +4,7 @@
 #include "p2pool/network_config.hpp"
 #include "p2pool/share_tracker.hpp"
 #include "p2pool/share_verify.hpp"
+#include "p2pool/profile.hpp"
 #include "p2pool/socket_win.h"
 #ifndef _WIN32
 #include <ifaddrs.h>
@@ -475,6 +476,7 @@ void P2pServer::ingestWorkerLoop() {
             ingest_queue_.pop();
         }
         if (!tracker_ || wire.empty()) continue;
+        PROFILE_SCOPE("P2pServer::ingestWorkerLoop");
         if (!tracker_->add(wire)) continue;
         auto h_canon = share_header_hash_from_wire(wire.data(), wire.size(), net_->identifier.data(),
                                                    net_->p2pool_segwit_activation_version);

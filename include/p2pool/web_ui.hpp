@@ -116,6 +116,7 @@ public:
     void run();
     void stop();
     std::string getStatsJson();
+    void warmupStatsCache();
     /** Handle one HTTP connection (for combined stratum+web listener). Caller closes fd after return. */
     void handleOneConnection(int fd);
 

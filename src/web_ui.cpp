@@ -1,6 +1,7 @@
 #include "p2pool/web_ui.hpp"
 #include "p2pool/metrics_history.hpp"
 #include "p2pool/stratum_user.hpp"
+#include "p2pool/profile.hpp"
 #include "p2pool/socket_win.h"
 #include <cstring>
 #include <sstream>
@@ -501,6 +502,17 @@ WebUi::~WebUi() { stop(); }
 
 void WebUi::setStats(std::function<WebUiStats()> getter) {
     get_stats_ = std::move(getter);
+}
+
+void WebUi::warmupStatsCache() {
+    std::thread([this]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::cerr << "[INFO] Starting /stats cache warm-up...\n";
+        (void)getStatsJson();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(t1 - t0).count();
+        std::cerr << "[INFO] /stats cache warm-up completed in " << sec << " seconds.\n";
+    }).detach();
 }
 
 void WebUi::setMetricsHistory(MetricsHistory* metrics) {
@@ -1355,6 +1367,7 @@ std::string WebUi::buildRecentHtml(const WebUiStats& s, const std::string& host)
 }
 
 std::string WebUi::buildJson(const WebUiStats& s) {
+    PROFILE_SCOPE("WebUi::buildStatsJson");
     double workers_hr_sum = 0.0;
     for (const auto& row : s.miner_rows) {
         if (row.hashrate_hs > 0.0 && std::isfinite(row.hashrate_hs)) workers_hr_sum += row.hashrate_hs;

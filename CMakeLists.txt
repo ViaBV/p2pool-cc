@@ -159,6 +159,49 @@ if(NOT WIN32)
         CURL::libcurl
         Threads::Threads
     )
+
+    add_executable(analyze-sharechain-health
+        tools/analyze_sharechain_health.cpp
+        src/share_tracker.cpp
+        src/crypto.cpp
+        src/sha256_midstate.cpp
+        src/p2pool_share.cpp
+        src/network_config.cpp
+        src/p2p_log.cpp
+        src/rpc_client.cpp
+        src/work.cpp
+        src/share_verify.cpp
+        src/stratum_user.cpp
+        litecoin_scrypt/scrypt.c
+        external/x11hash/x11.c
+        external/x11hash/sha3/blake.c
+        external/x11hash/sha3/bmw.c
+        external/x11hash/sha3/groestl.c
+        external/x11hash/sha3/jh.c
+        external/x11hash/sha3/keccak.c
+        external/x11hash/sha3/skein.c
+        external/x11hash/sha3/luffa.c
+        external/x11hash/sha3/cubehash.c
+        external/x11hash/sha3/shavite.c
+        external/x11hash/sha3/simd.c
+        external/x11hash/sha3/echo.c
+        external/x11hash/sha3/aes_helper.c
+    )
+    target_include_directories(analyze-sharechain-health PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
+        ${OPENSSL_INCLUDE_DIR}
+        ${json_SOURCE_DIR}/single_include
+    )
+    target_link_libraries(analyze-sharechain-health PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        Threads::Threads
+    )
 endif()
 if(WIN32)
     target_link_libraries(p2pool-cc PRIVATE ws2_32)
