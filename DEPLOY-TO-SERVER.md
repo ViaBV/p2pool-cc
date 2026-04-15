@@ -12,13 +12,13 @@
 
 ```bash
 # Подставить свой логин и хост сервера
-scp /root/p2pool-cc/build/p2pool-cc root@79.120.66.81:/root/p2pool-cc/build/p2pool-cc
+scp /root/p2pool/p2pool-cc/build/p2pool-cc root@79.120.66.81:/root/p2pool/p2pool-cc/build/p2pool-cc
 ```
 
 На сервере 79.120.66.81:
 
 ```bash
-cd /root/p2pool-cc
+cd /root/p2pool/p2pool-cc
 ./p2pool-cc stop ltc; ./p2pool-cc stop bch; ./p2pool-cc stop dash; ./p2pool-cc stop dgb
 sleep 2
 ./start-all.sh
@@ -29,8 +29,8 @@ sleep 2
 Если p2pool-cc уже лежит на 79.120.66.81 и вы там же собираете:
 
 ```bash
-cd /root/p2pool-cc/build && make -j4
-cd /root/p2pool-cc
+cd /root/p2pool/p2pool-cc/build && make -j4
+cd /root/p2pool/p2pool-cc
 ./p2pool-cc stop ltc; ./p2pool-cc stop bch; ./p2pool-cc stop dash; ./p2pool-cc stop dgb
 sleep 2
 ./start-all.sh

@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <queue>
 #include <array>
+#include <thread>
+#include <condition_variable>
 
 namespace p2pool {
 
@@ -63,6 +65,7 @@ public:
     void requestBackfillFromBest(size_t max_depth = 1024, size_t max_requests = 64, uint64_t parents = 256);
     SchedulerStats getSchedulerStats() const;
     PeerScoreHistogram getPeerScoreHistogram() const;
+    size_t getIngestQueueSize() const;
 
 private:
     void acceptLoop();
@@ -101,6 +104,10 @@ private:
     void schedulerMarkFailed(const uint256_t& hash);
     void processScheduledRequests(int max_count = 10, int max_per_peer = 3, uint64_t parents = 128);
     void backfillBestChain(size_t max_depth = 512, size_t max_requests = 64, uint64_t parents = 256);
+    void startIngestWorkers();
+    void stopIngestWorkers();
+    void ingestWorkerLoop();
+    void enqueueShareForIngest(std::vector<uint8_t>&& wire);
     bool parseVersion(const std::vector<uint8_t>& payload, uint32_t& version_out, uint64_t& nonce_out, std::string& sub_version_out, uint256_t* best_share_hash_out);
     void outboundLoop(const std::vector<std::pair<std::string, uint16_t>>& bootstrap_peers);
     void pingLoop();
@@ -136,6 +143,23 @@ private:
     std::unordered_map<int, int> peer_score_by_fd_;
     std::unordered_map<int, int> peer_empty_reply_streak_by_fd_;
     std::unordered_map<int, std::chrono::steady_clock::time_point> peer_ban_until_by_fd_;
+    struct LastOutCmd {
+        std::string cmd;
+        size_t payload_len = 0;
+        std::chrono::steady_clock::time_point at{};
+    };
+    struct PeerBackoffState {
+        int fails = 0;
+        std::chrono::steady_clock::time_point last_fail{};
+        std::chrono::steady_clock::time_point backoff_until{};
+    };
+    std::unordered_map<int, LastOutCmd> last_out_cmd_by_fd_;
+    std::unordered_map<std::string, PeerBackoffState> peer_backoff_by_ip_;
+    std::vector<std::thread> ingest_workers_;
+    std::queue<std::vector<uint8_t>> ingest_queue_;
+    mutable std::mutex ingest_queue_mutex_;
+    std::condition_variable ingest_queue_cv_;
+    std::atomic<bool> ingest_workers_running_{false};
     std::atomic<uint64_t> backfill_requests_sent_{0};
     std::atomic<uint64_t> backfill_requests_success_{0};
 };

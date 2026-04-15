@@ -545,10 +545,21 @@ int64_t WebUi::parseGraphWindowSec(const std::string& query) {
     return 86400;
 }
 
+static int statsCacheTtlSec() {
+    const char* e = std::getenv("P2POOL_STATS_CACHE_TTL_SEC");
+    if (!e || !*e) return 2;
+    const int v = std::atoi(e);
+    if (v < 0) return 0;
+    if (v > 60) return 60;
+    return v;
+}
+
 void WebUi::stop() {
     running_ = false;
     int fd = listener_fd_.exchange(-1);
     if (fd >= 0) p2pool_close_socket(fd);
+    while (stats_refresh_running_.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 void WebUi::handleOneConnection(int fd) {
@@ -900,26 +911,28 @@ void WebUi::handleClient(int fd) {
             if (body.empty()) body = "{\"error\":\"not_found\"}";
         }
     } else {
-        WebUiStats s;
-        try {
-            s = get_stats_ ? get_stats_() : WebUiStats();
-        } catch (...) {
-            s = WebUiStats();
-        }
-        // DGB has two entrypoints (:5027 sha256 and :5025 scrypt via nginx stream).
-        // Use requested Host port to render correct active tab and POOL port.
-        if (s.network_name == "digibyte" && (host_port == 5025 || host_port == 5027)) {
-            s.stratum_port = host_port;
-        }
-        if (want_recent) {
-            body = buildRecentHtml(s, host);
-            content_type = "text/html; charset=utf-8";
-        } else if (want_json) {
-            body = buildJson(s);
+        if (want_json) {
+            body = getStatsJson();
             content_type = "application/json";
         } else {
-            body = buildHtml(s, host);
+            WebUiStats s;
+            try {
+                s = get_stats_ ? get_stats_() : WebUiStats();
+            } catch (...) {
+                s = WebUiStats();
+            }
+            // DGB has two entrypoints (:5027 sha256 and :5025 scrypt via nginx stream).
+            // Use requested Host port to render correct active tab and POOL port.
+            if (s.network_name == "digibyte" && (host_port == 5025 || host_port == 5027)) {
+                s.stratum_port = host_port;
+            }
+            if (want_recent) {
+            body = buildRecentHtml(s, host);
             content_type = "text/html; charset=utf-8";
+            } else {
+                body = buildHtml(s, host);
+                content_type = "text/html; charset=utf-8";
+            }
         }
     }
     int status = (request.size() >= maxHttpRequestBytes() && request.find("\r\n\r\n") == std::string::npos) ? 413
@@ -942,6 +955,54 @@ void WebUi::handleClient(int fd) {
         << body;
     std::string response = out.str();
     send(fd, response.c_str(), response.size(), 0);
+}
+
+std::string WebUi::getStatsJson() {
+    const auto now = std::chrono::steady_clock::now();
+    const int ttl = statsCacheTtlSec();
+    auto build_stats_json_now = [this]() -> std::string {
+        WebUiStats s;
+        try {
+            s = get_stats_ ? get_stats_() : WebUiStats();
+        } catch (...) {
+            s = WebUiStats();
+        }
+        return buildJson(s);
+    };
+    std::string stale;
+    {
+        std::lock_guard<std::mutex> lk(stats_cache_mutex_);
+        if (!cached_stats_json_.empty()) {
+            if (ttl > 0) {
+                const auto age = std::chrono::duration_cast<std::chrono::seconds>(now - cached_stats_timestamp_).count();
+                if (age < ttl) return cached_stats_json_;
+                stale = cached_stats_json_;
+            } else {
+                stale = cached_stats_json_;
+            }
+        }
+    }
+    if (!stale.empty() && ttl > 0) {
+        if (!stats_refresh_running_.exchange(true, std::memory_order_acq_rel)) {
+            std::thread([this, build_stats_json_now]() {
+                const std::string fresh = build_stats_json_now();
+                {
+                    std::lock_guard<std::mutex> lk(stats_cache_mutex_);
+                    cached_stats_json_ = fresh;
+                    cached_stats_timestamp_ = std::chrono::steady_clock::now();
+                }
+                stats_refresh_running_.store(false, std::memory_order_release);
+            }).detach();
+        }
+        return stale;
+    }
+    const std::string fresh = build_stats_json_now();
+    {
+        std::lock_guard<std::mutex> lk(stats_cache_mutex_);
+        cached_stats_json_ = fresh;
+        cached_stats_timestamp_ = std::chrono::steady_clock::now();
+    }
+    return fresh;
 }
 
 static std::string formatUptime(double sec) {
@@ -1110,11 +1171,8 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       << "<button id=\"clientPingBtn\" style=\"margin-left:0.5rem;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:0.15rem 0.45rem;cursor:pointer\">Measure now</button></td></tr>"
       << "</tbody></table>"
       << "<p id=\"clientPingHistory\" style=\"font-size:0.78rem;color:var(--muted);margin:0.4rem 0 0 0\">Ping history: —</p>"
-      << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.75rem;margin-bottom:0\">Pool commission " << static_cast<int>(s.node_fee_pct) << "%. Decentralized PPS in sharechain.</p>"
+      << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.75rem;margin-bottom:0\">Pool commission " << static_cast<int>(s.node_fee_pct) << "%.</p>"
       << "</div>"
-      << "<p style=\"font-size:0.85rem;color:var(--muted);margin:0 0 1rem 0\">"
-      << "<a href=\"" << webAbs("/static/classic/") << "\" style=\"color:var(--accent)\">Classic UI</a> (как Python p2pool) · "
-      << "<a href=\"" << webAbs("/static/classic/graphs.html") << "?Day\" style=\"color:var(--accent)\">Graphs</a> · GBT, memory, pool+chain hashrate</p>"
       << "<div class=\"miners-block\"><h2>Active miners on this node</h2>";
     std::string explorer_base = (s.network_name == "bitcoin")
         ? "https://mempool.space/address/"
@@ -1322,7 +1380,8 @@ std::string WebUi::buildJson(const WebUiStats& s) {
     o << ",\"scheduler\":{\"queue_depth\":" << s.scheduler_queue_depth
       << ",\"pending_requests\":" << s.scheduler_pending_requests
       << ",\"backfill_sent\":" << s.scheduler_backfill_sent
-      << ",\"backfill_success\":" << s.scheduler_backfill_success << "}"
+      << ",\"backfill_success\":" << s.scheduler_backfill_success
+      << ",\"ingest_queue_depth\":" << s.scheduler_ingest_queue_depth << "}"
       << ",\"peers\":{\"total\":" << s.p2p_peers
       << ",\"active\":" << s.peers_active
       << ",\"score_distribution\":{\"0-25\":" << s.peer_score_0_25

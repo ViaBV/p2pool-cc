@@ -484,6 +484,7 @@ int main(int argc, char* argv[]) {
             s.scheduler_pending_requests = sch.pending_requests;
             s.scheduler_backfill_sent = sch.backfill_sent;
             s.scheduler_backfill_success = sch.backfill_success;
+            s.scheduler_ingest_queue_depth = static_cast<uint64_t>(p2p.getIngestQueueSize());
             const auto ph = p2p.getPeerScoreHistogram();
             s.peers_active = ph.active;
             s.peer_score_0_25 = ph.buckets[0];

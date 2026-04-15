@@ -179,13 +179,14 @@ static bool skip_bootstrap_dest_addr(const struct in_addr& addr) {
 }
 
 /** On failure, if partial_out != nullptr, *partial_out = bytes already placed in buf. */
-static bool readExactly(int fd, void* buf, size_t len, size_t* partial_out) {
+static bool readExactly(int fd, void* buf, size_t len, size_t* partial_out, int* last_errno) {
     auto* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
     while (len) {
         p2pool_ssize_t n = recv(fd, reinterpret_cast<char*>(p), static_cast<int>(len), 0);
         if (n <= 0) {
             if (partial_out) *partial_out = got;
+            if (last_errno) *last_errno = (n == 0 ? 0 : errno);
             return false;
         }
         const size_t chunk = static_cast<size_t>(n);
@@ -194,6 +195,7 @@ static bool readExactly(int fd, void* buf, size_t len, size_t* partial_out) {
         len -= chunk;
     }
     if (partial_out) *partial_out = got;
+    if (last_errno) *last_errno = 0;
     return true;
 }
 
@@ -400,6 +402,7 @@ P2pServer::P2pServer(const NetConfig* net, ShareTracker* tracker, uint16_t liste
     std::random_device rd;
     std::mt19937_64 gen(rd());
     my_nonce_ = gen();
+    startIngestWorkers();
 }
 
 P2pServer::~P2pServer() { stop(); }
@@ -407,6 +410,7 @@ P2pServer::~P2pServer() { stop(); }
 void P2pServer::stop() {
     running_ = false;
     outbound_running_ = false;
+    stopIngestWorkers();
     int fd = listener_fd_.exchange(-1);
     if (fd >= 0) p2pool_close_socket(fd);
     std::lock_guard<std::mutex> lock(peers_mutex_);
@@ -414,6 +418,98 @@ void P2pServer::stop() {
     peer_fds_.clear();
     peer_fds_in_.clear();
     peer_fds_out_.clear();
+}
+
+void P2pServer::startIngestWorkers() {
+    bool expected = false;
+    if (!ingest_workers_running_.compare_exchange_strong(expected, true)) return;
+    unsigned n_workers = std::thread::hardware_concurrency();
+    if (n_workers == 0) n_workers = 1;
+    if (const char* e = std::getenv("P2POOL_INGEST_WORKERS")) {
+        const int v = std::atoi(e);
+        if (v > 0 && v <= 256) n_workers = static_cast<unsigned>(v);
+    }
+    ingest_workers_.reserve(n_workers);
+    for (unsigned i = 0; i < n_workers; ++i)
+        ingest_workers_.emplace_back(&P2pServer::ingestWorkerLoop, this);
+    std::cerr << "[INGEST] worker pool started, workers=" << n_workers << '\n';
+}
+
+void P2pServer::stopIngestWorkers() {
+    bool expected = true;
+    if (!ingest_workers_running_.compare_exchange_strong(expected, false)) return;
+    ingest_queue_cv_.notify_all();
+    for (auto& t : ingest_workers_) {
+        if (t.joinable()) t.join();
+    }
+    ingest_workers_.clear();
+    {
+        std::lock_guard<std::mutex> lk(ingest_queue_mutex_);
+        std::queue<std::vector<uint8_t>> empty;
+        ingest_queue_.swap(empty);
+    }
+}
+
+void P2pServer::enqueueShareForIngest(std::vector<uint8_t>&& wire) {
+    if (!ingest_workers_running_.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> lk(ingest_queue_mutex_);
+        ingest_queue_.push(std::move(wire));
+    }
+    ingest_queue_cv_.notify_one();
+}
+
+void P2pServer::ingestWorkerLoop() {
+    while (true) {
+        std::vector<uint8_t> wire;
+        {
+            std::unique_lock<std::mutex> lk(ingest_queue_mutex_);
+            ingest_queue_cv_.wait(lk, [this]() {
+                return !ingest_queue_.empty() || !ingest_workers_running_.load(std::memory_order_relaxed);
+            });
+            if (ingest_queue_.empty()) {
+                if (!ingest_workers_running_.load(std::memory_order_relaxed)) break;
+                continue;
+            }
+            wire = std::move(ingest_queue_.front());
+            ingest_queue_.pop();
+        }
+        if (!tracker_ || wire.empty()) continue;
+        if (!tracker_->add(wire)) continue;
+        auto h_canon = share_header_hash_from_wire(wire.data(), wire.size(), net_->identifier.data(),
+                                                   net_->p2pool_segwit_activation_version);
+        uint256_t key{};
+        if (h_canon.size() == 32)
+            memcpy(key.data(), h_canon.data(), 32);
+        else
+            key = sha256d(wire.data(), wire.size());
+        const std::string hex = uint256_hex_be(key);
+        if (on_share_added_) on_share_added_(hex);
+        if (on_share_observed_) on_share_observed_(hex, wire);
+        auto header_bits = share_header_80_and_bits_from_wire(wire.data(), wire.size(), net_->identifier.data(),
+                                                               net_->p2pool_segwit_activation_version);
+        if (!header_bits || header_bits->first.size() != 80 || !on_block_found_) continue;
+        bool is_block = false;
+        uint256_t block_hash{};
+        if (net_->name == "digibyte") {
+            auto ph_s = pow_hash(PowAlgo::SHA256D, header_bits->first.data());
+            auto ph_c = pow_hash(PowAlgo::SCRYPT, header_bits->first.data());
+            if (hash_meets_target(ph_s, header_bits->second)) { is_block = true; block_hash = ph_s; }
+            else if (hash_meets_target(ph_c, header_bits->second)) { is_block = true; block_hash = ph_c; }
+        } else {
+            block_hash = pow_hash(net_->pow_algo, header_bits->first.data());
+            is_block = hash_meets_target(block_hash, header_bits->second);
+        }
+        if (!is_block) continue;
+        std::string block_hex;
+        block_hex.reserve(64);
+        for (int j = 31; j >= 0; --j) {
+            char buf[4];
+            snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned char>(block_hash.data()[j]));
+            block_hex += buf;
+        }
+        on_block_found_(block_hex);
+    }
 }
 
 uint32_t P2pServer::peerCount() const {
@@ -526,6 +622,11 @@ void P2pServer::run() {
 }
 
 void P2pServer::acceptLoop() {
+    int max_incoming_tcp = 512;
+    if (const char* e = std::getenv("P2POOL_P2P_MAX_INCOMING_TCP")) {
+        const int v = std::atoi(e);
+        if (v >= 32 && v <= 4096) max_incoming_tcp = v;
+    }
     while (running_) {
         fd_set rfds;
         FD_ZERO(&rfds);
@@ -538,6 +639,15 @@ void P2pServer::acceptLoop() {
             if (client >= 0) {
                 std::string addr = inet_ntoa(peer_addr.sin_addr);
                 uint16_t port = ntohs(peer_addr.sin_port);
+                {
+                    std::lock_guard<std::mutex> lock(peers_mutex_);
+                    if (static_cast<int>(peer_addr_by_fd_.size()) >= max_incoming_tcp) {
+                        std::cerr << "P2P: drop incoming " << addr << ":" << port
+                                  << " (max incoming tcp reached: " << max_incoming_tcp << ")\n";
+                        p2pool_close_socket(client);
+                        continue;
+                    }
+                }
                 std::cout << "P2P: connection from " << addr << ":" << port << std::endl;
                 if (p2pool_p2p_peer_diag_enabled())
                     std::cerr << "[P2P] Incoming TCP from " << addr << ":" << port << '\n';
@@ -548,6 +658,11 @@ void P2pServer::acceptLoop() {
 }
 
 void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_addr, uint16_t peer_port) {
+    const std::string peer_ip = peer_addr;
+    auto should_log_peer_detail = [&](int read_err) {
+        if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled()) return true;
+        return (!peer_ip.empty() && peer_ip == "79.120.66.81" && (read_err == 1 || read_err == 4 || read_err == 5));
+    };
     if (p2pool_p2p_trace_enabled()) {
         std::cerr << "[P2P] Connected to peer: " << peer_addr << ":" << peer_port
                   << (incoming ? " (incoming)" : " (outgoing)") << "\n";
@@ -576,6 +691,35 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
         int read_err = 0;
         if (!readMessage(fd, cmd, payload, read_err)) {
             std::cout << "P2P: read failed (reason=" << read_err << ") closing " << (incoming ? peer_addr : "") << std::endl;
+            if (should_log_peer_detail(read_err)) {
+                LastOutCmd last{};
+                {
+                    std::lock_guard<std::mutex> lk(peers_mutex_);
+                    auto it = last_out_cmd_by_fd_.find(fd);
+                    if (it != last_out_cmd_by_fd_.end()) last = it->second;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                const auto age_ms = (last.at.time_since_epoch().count() == 0)
+                    ? -1LL
+                    : static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last.at).count());
+                std::cerr << "[P2P] read-fail detail peer=" << (peer_ip.empty() ? "?" : peer_ip)
+                          << ":" << peer_port
+                          << " incoming=" << (incoming ? 1 : 0)
+                          << " reason=" << read_err
+                          << " last_out_cmd=" << (last.cmd.empty() ? "(none)" : last.cmd)
+                          << " last_out_payload=" << last.payload_len
+                          << " last_out_age_ms=" << age_ms
+                          << " errno=" << errno << " (" << std::strerror(errno) << ")"
+                          << std::endl;
+            }
+            if (!peer_ip.empty()) {
+                std::lock_guard<std::mutex> lk(peers_mutex_);
+                auto& st = peer_backoff_by_ip_[peer_ip];
+                st.last_fail = std::chrono::steady_clock::now();
+                st.fails = std::min(st.fails + 1, 1000);
+                const int penalty = std::min(60, 2 + st.fails * 2);
+                st.backoff_until = st.last_fail + std::chrono::seconds(penalty);
+            }
             if (p2pool_p2p_peer_diag_enabled() && !got_version) {
                 if (read_err == 2)
                     std::cerr << "[P2P] Handshake failed reason: bad PREFIX or wrong port (not p2pool P2P)\n";
@@ -653,6 +797,13 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
                 peer_score_by_fd_[fd] = 0;
                 peer_empty_reply_streak_by_fd_[fd] = 0;
                 peer_ban_until_by_fd_.erase(fd);
+                if (!peer_ip.empty()) {
+                    auto itb = peer_backoff_by_ip_.find(peer_ip);
+                    if (itb != peer_backoff_by_ip_.end()) {
+                        itb->second.fails = 0;
+                        itb->second.backoff_until = std::chrono::steady_clock::time_point{};
+                    }
+                }
             }
             std::cout << "P2P: peer added (" << (incoming ? "in" : "out") << ") ver=" << ver << " "
                       << peer_display_label(incoming, peer_addr, peer_port, port_) << std::endl;
@@ -925,6 +1076,7 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
         peer_score_by_fd_.erase(fd);
         peer_empty_reply_streak_by_fd_.erase(fd);
         peer_ban_until_by_fd_.erase(fd);
+        last_out_cmd_by_fd_.erase(fd);
     }
     p2pool_close_socket(fd);
 }
@@ -933,7 +1085,8 @@ bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& 
     out_err = 0;
     uint8_t buf[8 + 12 + 4 + 4];
     size_t got_hdr = 0;
-    if (!readExactly(fd, buf, sizeof(buf), &got_hdr)) {
+    int io_errno = 0;
+    if (!readExactly(fd, buf, sizeof(buf), &got_hdr, &io_errno)) {
         out_err = 1;  // 1=recv / EOF before full header
         if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX"))) {
             P2pCerrLockGuard loglk;
@@ -943,6 +1096,10 @@ bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& 
                 std::cerr << "[P2P] partial header recv_bytes=" << got_hdr << " compact_hex=" << hex_prefix64_compact(buf, got_hdr) << '\n';
                 p2pool_hex_dump_lines(std::cerr, buf, got_hdr, 96);
             }
+        }
+        if (io_errno != 0 && (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled())) {
+            P2pCerrLockGuard loglk;
+            std::cerr << "[P2P] readMessage header recv errno=" << io_errno << " (" << std::strerror(io_errno) << ")\n";
         }
         return false;
     }
@@ -966,12 +1123,17 @@ bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& 
     }
     payload.resize(len);
     size_t got_pl = 0;
-    if (len && !readExactly(fd, payload.data(), len, &got_pl)) {
+    io_errno = 0;
+    if (len && !readExactly(fd, payload.data(), len, &got_pl, &io_errno)) {
         out_err = 4;  // 4=payload read
         if (got_pl > 0 && (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX")))) {
             P2pCerrLockGuard loglk;
             std::cerr << "[P2P] partial payload cmd=\"" << command << "\" declared_len=" << len << " recv_bytes=" << got_pl << '\n';
             p2pool_hex_dump_lines(std::cerr, payload.data(), got_pl, 128);
+        }
+        if (io_errno != 0 && (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled())) {
+            P2pCerrLockGuard loglk;
+            std::cerr << "[P2P] readMessage payload recv errno=" << io_errno << " (" << std::strerror(io_errno) << ")\n";
         }
         return false;
     }
@@ -1133,6 +1295,10 @@ bool P2pServer::sendPacket(int fd, const std::string& command, const uint8_t* pa
     }
     p2p_hex_dump("out", command, payload, payload_len);
     p2p_hex_dump_full_wire("out", packet.data(), packet.size());
+    {
+        std::lock_guard<std::mutex> lock(peers_mutex_);
+        last_out_cmd_by_fd_[fd] = LastOutCmd{command, payload_len, std::chrono::steady_clock::now()};
+    }
     return writeExactly(fd, packet.data(), packet.size());
 }
 
@@ -1285,201 +1451,15 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
                       << ", orphan: " << orphan_count << '\n';
         }
     }
-    for (const auto& inbound : inbound_items) {
-        uint64_t type_val = inbound.type_val;
-        const std::vector<uint8_t>& wire = inbound.wire;
-        ShareChainMeta pm;
-        const bool pm_ok = share_wire_parse_meta(wire.data(), wire.size(), pm, net_->p2pool_segwit_activation_version);
-        auto h_canon = share_header_hash_from_wire(wire.data(), wire.size(), net_->identifier.data(),
-                                                   net_->p2pool_segwit_activation_version);
-        const bool canonical = (h_canon.size() == 32);
-        uint256_t key{};
-        if (canonical)
-            memcpy(key.data(), h_canon.data(), 32);
-        else {
-            uint256_t rawh = sha256d(wire.data(), wire.size());
-            memcpy(key.data(), rawh.data(), 32);
-        }
-        bool prev_all_zero = true;
-        for (int j = 0; j < 32; ++j)
-            if (pm.previous_share_hash[(size_t)j] != 0) {
-                prev_all_zero = false;
-                break;
-            }
-        StoredShare parent_wire;
-        const bool parent_known = prev_all_zero || tracker_->get(pm.previous_share_hash, parent_wire);
-        auto header_bits = share_header_80_and_bits_from_wire(wire.data(), wire.size(), net_->identifier.data(),
-                                                               net_->p2pool_segwit_activation_version);
-        bool pow_ok = false;
-        if (header_bits && header_bits->first.size() == 80) {
-            if (net_->name == "digibyte") {
-                auto ph_s = pow_hash(PowAlgo::SHA256D, header_bits->first.data());
-                auto ph_c = pow_hash(PowAlgo::SCRYPT, header_bits->first.data());
-                pow_ok = hash_meets_target(ph_s, header_bits->second) || hash_meets_target(ph_c, header_bits->second);
-            } else {
-                uint256_t ph = pow_hash(net_->pow_algo, header_bits->first.data());
-                pow_ok = hash_meets_target(ph, header_bits->second);
-            }
-        }
-        uint32_t sh_ts = 0;
-        const bool ts_parse = share_wire_extract_min_header_timestamp(wire.data(), wire.size(), &sh_ts);
-        ShareWireExplorerInfo mh_in{};
-        const bool mh_in_ok = share_wire_extract_min_header_info(wire.data(), wire.size(), mh_in);
-        std::string fail_reasons;
-        if (!pm_ok) fail_reasons += "meta_parse;";
-        if (!canonical) fail_reasons += "no_header_hash;";
-        if (!pow_ok) fail_reasons += "pow;";
-        if (!prev_all_zero && !parent_known) fail_reasons += "unknown_parent;";
-        if (!ts_parse) fail_reasons += "min_header_ts;";
-        const bool strict_ok =
-            pm_ok && canonical && pow_ok && (prev_all_zero || parent_known) && ts_parse;
-        if (!strict_ok && fail_reasons.empty()) fail_reasons = "other;";
-        if (peer_is_python && std::getenv("P2POOL_WIRE_COMPARE") && std::getenv("P2POOL_WIRE_COMPARE")[0] != '0') {
-            std::vector<uint8_t> local_copy;
-            {
-                std::lock_guard<std::mutex> lk_d(diag_mutex_);
-                local_copy = last_broadcast_share_wire_;
-            }
-            if (!local_copy.empty()) {
-                std::cerr << "[WIRE_COMPARE] (last local broadcast vs this inbound Python share)\n";
-                log_wire_compare_stderr("local", local_copy.data(), local_copy.size(), wire.data(), wire.size());
-            }
-        }
-        const bool want_py_validate_log =
-            peer_is_python && (p2pool_validate_python_share_log_enabled() || p2pool_p2p_share_wire_diag_enabled() ||
-                                p2pool_p2p_peer_diag_enabled());
-        if (want_py_validate_log) {
-            std::cerr << "[VALIDATE] Share from Python peer " << (peer_plain.empty() ? "?" : peer_plain) << ":\n";
-            std::cerr << "  share_type: " << type_val << " (expected " << static_cast<unsigned>(net_->p2pool_share_type_version) << " NewShare)\n";
-            std::cerr << "  share_version (min_header): " << (mh_in_ok ? std::to_string(mh_in.version) : std::string("(n/a)")) << '\n';
-            std::cerr << "  timestamp: " << (ts_parse ? std::to_string(static_cast<unsigned long>(sh_ts)) : std::string("(n/a)")) << '\n';
-            std::cerr << "  previous_share_hash: " << uint256_hex_be(pm.previous_share_hash) << '\n';
-            std::cerr << "  bits: " << (header_bits ? compact_bits_hex(header_bits->second) : std::string("(n/a)")) << '\n';
-            std::cerr << "  PoW check: " << (pow_ok ? "OK" : "FAIL") << (pow_ok ? "" : " (header hash vs bits)") << '\n';
-            std::cerr << "  Parent share exists: " << ((prev_all_zero || parent_known) ? "YES" : "NO") << '\n';
-            std::cerr << "  Timestamp valid: " << (ts_parse ? "YES" : "NO") << '\n';
-            std::cerr << "  Coinbase valid: not_checked (full coinbase not re-run on P2P ingest path)\n";
-        }
-        if (pm_ok && !prev_all_zero && !parent_known) {
-            if (p2pool_p2p_peer_diag_enabled()) {
-                std::cerr << "[TRACKER] Parent missing: hash=" << uint256_hex_be(pm.previous_share_hash)
-                          << ", requesting from peers\n";
-            }
-            enqueueShareRequest(pm.previous_share_hash, 1);
-        }
-        const bool was_requested = [this, &key]() {
-            std::lock_guard<std::mutex> lk(peers_mutex_);
-            return recent_share_requests_.find(key) != recent_share_requests_.end();
-        }();
-        if (!tracker_->add(wire)) {
+    for (auto& inbound : inbound_items) {
+        if (inbound.wire.empty()) {
             ++rejected;
-            if (was_requested) {
-                std::cerr << "[P2P] Received requested share: hash=" << uint256_hex_be(key) << ", added=NO\n";
-            }
-            if (p2pool_p2p_share_wire_diag_enabled()) {
-                std::string pl;
-                if (fd >= 0) {
-                    std::lock_guard<std::mutex> lk(peers_mutex_);
-                    auto it = peer_addr_by_fd_.find(fd);
-                    if (it != peer_addr_by_fd_.end() && !it->second.empty()) pl = it->second;
-                }
-                const size_t br = pl.find(" [");
-                if (br != std::string::npos) pl.resize(br);
-                std::cerr << "[P2P IN] shares from " << (pl.empty() ? "?" : pl) << ":\n";
-                std::cerr << "  - share_hash: " << uint256_hex_be(key) << '\n';
-                std::cerr << "  - prev_share_hash: " << uint256_hex_be(pm.previous_share_hash) << '\n';
-                std::cerr << "  - share_bits: "
-                          << (header_bits ? compact_bits_hex(header_bits->second) : std::string("(n/a)")) << '\n';
-                if (mh_in_ok) std::cerr << "  - min_header_version: " << mh_in.version << " timestamp: " << mh_in.timestamp << '\n';
-                std::cerr << "  - validation_result: FAIL (tracker_add_rejected)\n";
-                std::cerr << "  - added_to_tracker: NO\n";
-                std::cerr << "  - wire_size: " << wire.size() << " bytes\n";
-                std::cerr << "  - first 64 bytes: " << hex_prefix64_compact(wire.data(), wire.size()) << '\n';
-            }
-            if (want_py_validate_log)
-                std::cerr << "  Overall: REJECTED (tracker did not accept)\n";
             continue;
         }
-        if (was_requested) {
-            std::cerr << "[P2P] Received requested share: hash=" << uint256_hex_be(key) << ", added=YES\n";
-        }
-        const size_t depth = tracker_->chain_depth(key);
-        if (p2pool_p2p_share_wire_diag_enabled()) {
-            std::string pl;
-            if (fd >= 0) {
-                std::lock_guard<std::mutex> lk(peers_mutex_);
-                auto it = peer_addr_by_fd_.find(fd);
-                if (it != peer_addr_by_fd_.end() && !it->second.empty()) pl = it->second;
-            }
-            const size_t br = pl.find(" [");
-            if (br != std::string::npos) pl.resize(br);
-            std::cerr << "[P2P IN] shares from " << (pl.empty() ? "?" : pl) << ":\n";
-            std::cerr << "  - share_hash: " << uint256_hex_be(key) << '\n';
-            std::cerr << "  - prev_share_hash: " << uint256_hex_be(pm.previous_share_hash) << '\n';
-            std::cerr << "  - share_height: " << depth << '\n';
-            std::cerr << "  - share_bits: " << (header_bits ? compact_bits_hex(header_bits->second) : std::string("(n/a)")) << '\n';
-            if (mh_in_ok)
-                std::cerr << "  - min_header_version: " << mh_in.version << " timestamp: " << mh_in.timestamp << '\n';
-            std::cerr << "  - validation_result: " << (strict_ok ? "OK" : "FAIL") << " (" << (strict_ok ? "strict checks" : fail_reasons) << ")\n";
-            std::cerr << "  - added_to_tracker: YES\n";
-            std::cerr << "  - wire_size: " << wire.size() << " bytes\n";
-            std::cerr << "  - first 64 bytes: " << hex_prefix64_compact(wire.data(), wire.size()) << '\n';
-        }
-        if (want_py_validate_log)
-            std::cerr << "  Overall: " << (strict_ok ? "ACCEPTED (strict checks)" : "STORED (non-strict path; see fail flags)")
-                      << '\n';
-        if (p2pool_p2p_msglog_enabled() || p2pool_p2p_trace_enabled()) {
-            std::string peer_disp;
-            if (fd >= 0) {
-                std::lock_guard<std::mutex> lk(peers_mutex_);
-                auto it = peer_addr_by_fd_.find(fd);
-                if (it != peer_addr_by_fd_.end() && !it->second.empty()) peer_disp = it->second;
-            }
-            std::cerr << "[SHARE] Received share hash=" << uint256_hex_be(key) << " prev=" << uint256_hex_be(pm.previous_share_hash)
-                      << " height=" << depth;
-            if (!peer_disp.empty()) std::cerr << " peer=" << peer_disp;
-            std::cerr << "\n";
-            std::cerr << "[SHARE] Validation: PoW=" << (pow_ok ? "OK" : "FAIL") << " prev_known_before_add=" << (parent_known ? "OK" : "FAIL")
-                      << " meta_parse=" << (pm_ok ? "OK" : "FAIL") << " canonical_header=" << (canonical ? "OK" : "FAIL")
-                      << " min_header_ts=" << (ts_parse ? "OK" : "FAIL");
-            if (ts_parse) std::cerr << " ts=" << sh_ts;
-            std::cerr << "\n";
-        }
+        enqueueShareForIngest(std::move(inbound.wire));
         ++added;
-        std::string hex = uint256_hex_be(key);
-        if (on_share_added_) on_share_added_(hex);
-        if (on_share_observed_) on_share_observed_(hex, wire);
-        /* Block detection must run even when canonical header hash failed (fallback tracker key):
-         * header+bits often still parse; skipping hid network blocks from "Blocks found in last day". */
-        if (header_bits && header_bits->first.size() == 80 && on_block_found_) {
-            bool is_block = false;
-            uint256_t block_hash;
-            if (net_->name == "digibyte") {
-                auto ph_s = pow_hash(PowAlgo::SHA256D, header_bits->first.data());
-                auto ph_c = pow_hash(PowAlgo::SCRYPT, header_bits->first.data());
-                if (hash_meets_target(ph_s, header_bits->second)) { is_block = true; block_hash = ph_s; }
-                else if (hash_meets_target(ph_c, header_bits->second)) { is_block = true; block_hash = ph_c; }
-            } else {
-                block_hash = pow_hash(net_->pow_algo, header_bits->first.data());
-                is_block = hash_meets_target(block_hash, header_bits->second);
-            }
-            if (is_block) {
-                std::string block_hex;
-                for (int j = 31; j >= 0; --j) {
-                    char buf[4];
-                    snprintf(buf, sizeof(buf), "%02x", static_cast<unsigned char>(block_hash.data()[j]));
-                    block_hex += buf;
-                }
-                if (p2pool_block_log_enabled()) {
-                    std::cerr << "[BLOCK] Block found in P2P share! hash=" << block_hex << " height=" << depth
-                              << " block_target=0x" << std::hex << header_bits->second << std::dec
-                              << " share_key=" << hex << " canonical=" << (canonical ? "yes" : "no") << '\n';
-                }
-                on_block_found_(block_hex);
-            }
-        }
     }
-    if (n > 0) std::cout << "P2P: ingest shares added=" << added << "/" << n
+    if (n > 0) std::cout << "P2P: ingest shares queued=" << added << "/" << n
                          << " rejected=" << rejected << std::endl;
 }
 
@@ -1631,6 +1611,11 @@ P2pServer::PeerScoreHistogram P2pServer::getPeerScoreHistogram() const {
         else ++h.buckets[3];
     }
     return h;
+}
+
+size_t P2pServer::getIngestQueueSize() const {
+    std::lock_guard<std::mutex> lk(ingest_queue_mutex_);
+    return ingest_queue_.size();
 }
 
 void P2pServer::enqueueShareRequest(const uint256_t& hash, int priority) {
@@ -1891,6 +1876,21 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                 if (!inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf))) continue;
                 const std::string ip_str(ipbuf);
                 {
+                    std::lock_guard<std::mutex> lock(peers_mutex_);
+                    auto itb = peer_backoff_by_ip_.find(ip_str);
+                    if (itb != peer_backoff_by_ip_.end()) {
+                        const auto nowb = std::chrono::steady_clock::now();
+                        if (nowb < itb->second.backoff_until) {
+                            if (diag_peer_79 || p2pool_p2p_peer_diag_enabled()) {
+                                const auto left = std::chrono::duration_cast<std::chrono::seconds>(itb->second.backoff_until - nowb).count();
+                                std::cerr << "[P2P] outbound skip(backoff) " << ip_str << ":" << port
+                                          << " fails=" << itb->second.fails << " backoff_left_sec=" << left << '\n';
+                            }
+                            continue;
+                        }
+                    }
+                }
+                {
                     std::lock_guard<std::mutex> plock(peers_mutex_);
                     bool already = false;
                     for (const auto& kv : peer_addr_by_fd_) {
@@ -1933,6 +1933,14 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                         }
                     }
                     p2pool_close_socket(cfd);
+                    {
+                        std::lock_guard<std::mutex> lk(peers_mutex_);
+                        auto& st = peer_backoff_by_ip_[ip_str];
+                        st.last_fail = std::chrono::steady_clock::now();
+                        st.fails = std::min(st.fails + 1, 1000);
+                        const int penalty = std::min(120, 3 + st.fails * 3);
+                        st.backoff_until = st.last_fail + std::chrono::seconds(penalty);
+                    }
                     continue;
                 }
                 timeval tv_read{180, 0};

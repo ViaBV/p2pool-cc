@@ -57,7 +57,7 @@ p2pool-cc/
 ## Сборка и запуск
 
 ```bash
-cd /root/p2pool-cc/build
+cd /root/p2pool/p2pool-cc/build
 cmake .. && make
 
 # Управление пулами

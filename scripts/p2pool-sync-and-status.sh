@@ -2,7 +2,7 @@
 # Проверяет синхронизацию нод (bitcoind, litecoind и т.д.) и при достижении синка
 # запускает соответствующий p2pool-cc. Обновляет /var/www/html/p2pool-servers.json
 # с полями status (ok/fail) и node_syncing (true/false) для отображения на главной.
-# Запуск по крону каждые 5 мин: */5 * * * * /root/p2pool-cc/scripts/p2pool-sync-and-status.sh
+# Запуск по крону каждые 5 мин: */5 * * * * /root/p2pool/p2pool-cc/scripts/p2pool-sync-and-status.sh
 
 set -e
 DIR="$(cd "$(dirname "$0")/.." && pwd)"

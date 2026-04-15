@@ -4,7 +4,7 @@
 
 ## Расположение проекта
 
-Проект: `/root/p2pool-cc` — корень, без изменений при добавлении других сетей.
+Проект: `/root/p2pool/p2pool-cc` — канонический корень, без изменений при добавлении других сетей.
 
 ---
 
@@ -64,7 +64,7 @@ Wrapper при `start` читает `config/bitcoin.conf` или `config/litecoi
 ## Сборка
 
 ```bash
-cd /root/p2pool-cc/build
+cd /root/p2pool/p2pool-cc/build
 cmake ..
 make
 ```
@@ -80,7 +80,7 @@ Wrapper `p2pool-cc` управляет процессом: запуск в фо�
 ### Команды (англ.)
 
 ```bash
-cd /root/p2pool-cc
+cd /root/p2pool/p2pool-cc
 
 ./p2pool-cc start btc       # start Bitcoin pool (background)
 ./p2pool-cc start ltc       # start Litecoin pool (background)
@@ -102,7 +102,7 @@ cd /root/p2pool-cc
 Процесс запускается через `nohup` и продолжает работать после закрытия SSH. Для проверки:
 
 - `./p2pool-cc show btc` или `./p2pool-cc show ltc` — статус, PID и stats (если curl доступен)
-- Логи: `tail -f /root/p2pool-cc/run/p2pool-bitcoin.log` или `p2pool-litecoin.log`
+- Логи: `tail -f /root/p2pool/p2pool-cc/run/p2pool-bitcoin.log` или `p2pool-litecoin.log`
 - PID-файлы: `run/p2pool-bitcoin.pid`, `run/p2pool-litecoin.pid`
 
 Идентификация процесса в системе:
@@ -116,7 +116,7 @@ pgrep -a p2pool-cc
 ## Прямой запуск (без wrapper)
 
 ```bash
-cd /root/p2pool-cc/build
+cd /root/p2pool/p2pool-cc/build
 
 # Litecoin
 ./p2pool-cc --net litecoin

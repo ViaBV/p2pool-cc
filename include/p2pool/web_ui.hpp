@@ -7,6 +7,8 @@
 #include <atomic>
 #include <functional>
 #include <thread>
+#include <mutex>
+#include <chrono>
 
 #include "p2pool/stratum_server.hpp"
 #include "p2pool/p2pool_share.hpp"
@@ -81,6 +83,7 @@ struct WebUiStats {
     uint64_t scheduler_pending_requests = 0;
     uint64_t scheduler_backfill_sent = 0;
     uint64_t scheduler_backfill_success = 0;
+    uint64_t scheduler_ingest_queue_depth = 0;
     uint32_t peers_active = 0;
     uint32_t peer_score_0_25 = 0;
     uint32_t peer_score_25_50 = 0;
@@ -112,6 +115,7 @@ public:
     void setDebugPayoutsJson(std::function<std::string(int pplns_window_shares)> getter);
     void run();
     void stop();
+    std::string getStatsJson();
     /** Handle one HTTP connection (for combined stratum+web listener). Caller closes fd after return. */
     void handleOneConnection(int fd);
 
@@ -131,6 +135,10 @@ private:
     std::function<std::string()> get_debug_config_;
     std::function<std::string(int)> get_debug_payouts_;
     MetricsHistory* metrics_history_ = nullptr;
+    std::string cached_stats_json_;
+    std::chrono::steady_clock::time_point cached_stats_timestamp_{};
+    std::mutex stats_cache_mutex_;
+    std::atomic<bool> stats_refresh_running_{false};
     std::atomic<bool> running_{true};
     std::atomic<int> listener_fd_{-1};
 };
