@@ -41,6 +41,8 @@ struct WebUiStats {
     uint32_t p2p_peers = 0;
     uint32_t p2p_peers_in = 0;
     uint32_t p2p_peers_out = 0;
+    uint32_t p2p_peer_sockets_in = 0;
+    uint32_t p2p_peer_sockets_out = 0;
     /** Нода (bitcoind и т.д.) завершила IBD — зелёный статус в UI */
     bool daemon_synced = false;
     std::string daemon_sync_hint;  // кратко: "синхронизация..." или "OK"

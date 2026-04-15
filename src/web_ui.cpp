@@ -17,6 +17,10 @@
 #include <unordered_map>
 #include <deque>
 #include <map>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace p2pool {
 
@@ -26,6 +30,82 @@ constexpr size_t kMainPageRecentBlocks = 5;
 constexpr size_t kMainPageRecentShares = 10;
 
 static std::string httpWebRootPrefix();
+
+/** Средний интервал блока цепи (для грубой оценки ETT блока пулом по sharechain vs network hashrate). */
+static double meanBlockIntervalSecForNetwork(const std::string& net) {
+    if (net == "litecoin" || net == "digibyte") return 150.0;
+    if (net == "dash" || net == "dash_testnet") return 150.0;
+    return 600.0;
+}
+
+/** Ожидаемое время до блока, найденного «всем» p2pool sharechain: ~(network_hr/pool_hr)*T_block. &lt;0 если данных нет. */
+static double expectedTimeToBlockPoolSec(const WebUiStats& s) {
+    const double pool = s.sharechain_global_pool_hashrate_hs;
+    const double netw = s.chain_network_hashrate_hs;
+    if (!(pool > 0.0) || !std::isfinite(pool) || !(netw > 0.0) || !std::isfinite(netw)) return -1.0;
+    const double ratio = netw / pool;
+    if (!(ratio > 0.0) || !std::isfinite(ratio)) return -1.0;
+    const double T = meanBlockIntervalSecForNetwork(s.network_name);
+    const double eta = ratio * T;
+    if (!(eta > 0.0) || !std::isfinite(eta)) return -1.0;
+    return eta;
+}
+
+static std::string formatExpectedTimeToBlockPoolHtml(const WebUiStats& s) {
+    const double eta = expectedTimeToBlockPoolSec(s);
+    if (eta < 0.0) return "— <span style=\"color:var(--muted)\">(нужны network hashrate и global pool rate со страницы)</span>";
+    const int64_t ei = static_cast<int64_t>(eta + 0.5);
+    std::string core;
+    if (ei < 120)
+        core = "~" + std::to_string(ei) + " s";
+    else if (ei < 7200)
+        core = "~" + std::to_string(ei / 60) + " min";
+    else if (ei < 172800)
+        core = "~" + std::to_string(ei / 3600) + " h";
+    else if (ei < 86400 * 3650LL)
+        core = "~" + std::to_string(ei / 86400) + " d";
+    else
+        core = "~>10 y";
+    return core + " <span style=\"color:var(--muted)\">(оценка: network HR / sharechain pool HR × интервал блока)</span>";
+}
+
+/** Next to the built binary: …/build/p2pool-cc → …/web/classic (works when systemd WorkingDirectory is not the repo). */
+static std::string web_classic_dir_from_exe() {
+#ifndef _WIN32
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    std::string exe(buf);
+    const size_t slash = exe.find_last_of('/');
+    if (slash == std::string::npos) return {};
+    return exe.substr(0, slash) + "/../web/classic";
+#endif
+    return {};
+}
+
+/** Load classic static HTML: env P2POOL_CLASSIC_DIR, then path next to binary, then cwd-relative fallbacks. */
+static bool try_load_classic_file(std::string& body, const char* filename) {
+    std::vector<std::string> paths;
+    if (const char* d = std::getenv("P2POOL_CLASSIC_DIR")) {
+        if (d[0]) paths.emplace_back(std::string(d) + '/' + filename);
+    }
+    {
+        const std::string near = web_classic_dir_from_exe();
+        if (!near.empty()) paths.emplace_back(near + '/' + filename);
+    }
+    paths.emplace_back(std::string("web/classic/") + filename);
+    paths.emplace_back(std::string("../web/classic/") + filename);
+    paths.emplace_back(std::string("classic/") + filename);
+    for (const auto& p : paths) {
+        std::ifstream f(p, std::ios::binary);
+        if (f) {
+            body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            return true;
+        }
+    }
+    return false;
+}
 
 static void appendHtmlEscaped(std::ostringstream& o, const std::string& s) {
     for (unsigned char c : s) {
@@ -64,7 +144,8 @@ static std::string buildClassicPayoutsHtml(const WebUiStats& s) {
     o << "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
       << "<title>Payouts (classic)</title><style>" << kClassicTableCss() << "</style></head><body>"
       << "<h1>Payouts if a block were found NOW</h1>"
-      << "<p class=\"muted\">ShareTracker / get_current_payouts_coins, PPLNS window 8640 (see /stats, /debug/payouts).</p>"
+      << "<p class=\"muted\">PPLNS payout preview over a bounded share walk (fast UI; env P2POOL_UI_PAYOUT_MAX_SHARES, default 384). "
+         "Actual block rewards use the full window. See /stats, /debug/payouts.</p>"
       << "<table><thead><tr><th>Address</th><th>Amount (coins)</th></tr></thead><tbody>";
     if (s.current_payouts.empty()) {
         o << "<tr><td colspan=\"2\" class=\"muted\">No payout data (no best share, zero coinbase, or parse window empty).</td></tr>";
@@ -648,7 +729,8 @@ void WebUi::handleClient(int fd) {
         } catch (...) {
             s = WebUiStats();
         }
-        const bool ready = s.daemon_synced && s.block_height > 0 && (s.p2p_peers > 0 || s.p2p_peers_out > 0);
+        const bool ready = s.daemon_synced && s.block_height > 0 &&
+                           (s.p2p_peers > 0 || s.p2p_peers_out > 0 || s.p2p_peer_sockets_out > 0 || s.p2p_peer_sockets_in > 0);
         body = ready ? "{\"status\":\"ready\"}"
                      : "{\"status\":\"not_ready\",\"hint\":\"need synced daemon and at least one peer\"}";
         content_type = "application/json";
@@ -738,49 +820,19 @@ void WebUi::handleClient(int fd) {
             content_type = "text/plain";
         }
     } else if (want_classic_index) {
-        static const char* paths[] = {"web/classic/index.html", "../web/classic/index.html", "classic/index.html"};
-        bool ok = false;
-        for (const char* p : paths) {
-            std::ifstream f(p, std::ios::binary);
-            if (f) {
-                body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                ok = true;
-                break;
-            }
-        }
-        if (!ok) {
+        if (!try_load_classic_file(body, "index.html")) {
             body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Classic</title></head><body>"
                    "<p>classic index missing (web/classic/index.html).</p></body></html>";
         }
         content_type = "text/html; charset=utf-8";
     } else if (want_classic_graphs) {
-        static const char* paths[] = {"web/classic/graphs.html", "../web/classic/graphs.html", "classic/graphs.html"};
-        bool ok = false;
-        for (const char* p : paths) {
-            std::ifstream f(p, std::ios::binary);
-            if (f) {
-                body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                ok = true;
-                break;
-            }
-        }
-        if (!ok) {
+        if (!try_load_classic_file(body, "graphs.html")) {
             body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Graphs</title></head><body>"
                    "<p>classic graphs file missing (web/classic/graphs.html).</p></body></html>";
         }
         content_type = "text/html; charset=utf-8";
     } else if (want_classic_share) {
-        static const char* paths[] = {"web/classic/share.html", "../web/classic/share.html", "classic/share.html"};
-        bool ok = false;
-        for (const char* p : paths) {
-            std::ifstream f(p, std::ios::binary);
-            if (f) {
-                body.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                ok = true;
-                break;
-            }
-        }
-        if (!ok) {
+        if (!try_load_classic_file(body, "share.html")) {
             body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Share</title></head><body>"
                    "<p>classic share file missing (web/classic/share.html).</p></body></html>";
         }
@@ -1043,8 +1095,14 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
       << "<tr><td>Expected time to share (this node)</td><td>"
       << (s.vardiff_target_sec > 0.0 ? ("~" + std::to_string(static_cast<int>(s.vardiff_target_sec)) + " s") : "—")
       << "</td></tr>"
-      << "<tr><td>Node peers</td><td>" << s.p2p_peers_out << " out / " << s.p2p_peers_in << " in"
-      << " <span style=\"color:var(--muted)\">/ Expected time to block (pool): —</span></td></tr>"
+      << "<tr><td>Node peers</td><td>" << s.p2p_peers_out << " out";
+    if (s.p2p_peer_sockets_out > 0u)
+        o << " <span style=\"color:var(--muted)\">(" << s.p2p_peer_sockets_out << " tcp)</span>";
+    o << " / " << s.p2p_peers_in << " in";
+    if (s.p2p_peer_sockets_in > 0u)
+        o << " <span style=\"color:var(--muted)\">(" << s.p2p_peer_sockets_in << " tcp)</span>";
+    o << " <span style=\"color:var(--muted)\">/ Expected time to block (pool): </span>" << formatExpectedTimeToBlockPoolHtml(s)
+      << "</td></tr>"
       << "<tr><td>Node fee / donation</td><td>" << static_cast<int>(s.node_fee_pct) << "% / " << static_cast<int>(s.node_donation_pct) << "%</td></tr>"
       << "<tr><td>Node uptime</td><td>" << formatUptime(s.uptime_sec) << "</td></tr>"
       << "<tr><td>Node p2pool version / protocol</td><td>p2pool-cc 0.1.0 / " << s.protocol_version << "</td></tr>"
@@ -1253,7 +1311,15 @@ std::string WebUi::buildJson(const WebUiStats& s) {
       << ",\"stratum_authorized_sessions\":" << s.stratum_authorized_sessions
       << ",\"stratum_pending_sessions\":" << s.stratum_pending_sessions
       << ",\"p2p_peers\":" << s.p2p_peers << ",\"p2p_peers_in\":" << s.p2p_peers_in << ",\"p2p_peers_out\":" << s.p2p_peers_out
-      << ",\"scheduler\":{\"queue_depth\":" << s.scheduler_queue_depth
+      << ",\"p2p_peer_sockets_in\":" << s.p2p_peer_sockets_in << ",\"p2p_peer_sockets_out\":" << s.p2p_peer_sockets_out;
+    {
+        const double ett = expectedTimeToBlockPoolSec(s);
+        if (ett >= 0.0)
+            o << ",\"expected_time_to_block_pool_sec\":" << ett;
+        else
+            o << ",\"expected_time_to_block_pool_sec\":null";
+    }
+    o << ",\"scheduler\":{\"queue_depth\":" << s.scheduler_queue_depth
       << ",\"pending_requests\":" << s.scheduler_pending_requests
       << ",\"backfill_sent\":" << s.scheduler_backfill_sent
       << ",\"backfill_success\":" << s.scheduler_backfill_success << "}"

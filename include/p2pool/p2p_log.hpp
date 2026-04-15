@@ -8,6 +8,16 @@
 
 namespace p2pool {
 
+/**
+ * RAII: удерживает глобальный mutex stderr для P2P-диагностики (совместно с p2pool_hex_dump_lines / p2pool_log_p2p_frame).
+ */
+struct P2pCerrLockGuard {
+    P2pCerrLockGuard();
+    ~P2pCerrLockGuard();
+    P2pCerrLockGuard(const P2pCerrLockGuard&) = delete;
+    P2pCerrLockGuard& operator=(const P2pCerrLockGuard&) = delete;
+};
+
 /** P2POOL_P2P_LOG=1 или P2POOL_P2P_HEX=1 — структурированные [P2P]/[SHARE] логи и hex version в формате строк. */
 bool p2pool_p2p_trace_enabled();
 

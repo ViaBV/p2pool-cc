@@ -73,6 +73,92 @@ target_link_libraries(p2pool-cc PRIVATE
 if(NOT WIN32)
     add_executable(p2pool-p2p-probe tools/p2pool_p2p_probe.cpp)
     target_link_libraries(p2pool-p2p-probe PRIVATE OpenSSL::Crypto)
+
+    add_executable(share-wire-key
+        tools/share_wire_key.cpp
+        src/share_tracker.cpp
+        src/crypto.cpp
+        src/sha256_midstate.cpp
+        src/p2pool_share.cpp
+        src/network_config.cpp
+        src/p2p_log.cpp
+        src/rpc_client.cpp
+        src/work.cpp
+        src/share_verify.cpp
+        src/stratum_user.cpp
+        litecoin_scrypt/scrypt.c
+        external/x11hash/x11.c
+        external/x11hash/sha3/blake.c
+        external/x11hash/sha3/bmw.c
+        external/x11hash/sha3/groestl.c
+        external/x11hash/sha3/jh.c
+        external/x11hash/sha3/keccak.c
+        external/x11hash/sha3/skein.c
+        external/x11hash/sha3/luffa.c
+        external/x11hash/sha3/cubehash.c
+        external/x11hash/sha3/shavite.c
+        external/x11hash/sha3/simd.c
+        external/x11hash/sha3/echo.c
+        external/x11hash/sha3/aes_helper.c
+    )
+    target_include_directories(share-wire-key PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
+        ${OPENSSL_INCLUDE_DIR}
+        ${json_SOURCE_DIR}/single_include
+    )
+    target_link_libraries(share-wire-key PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        Threads::Threads
+    )
+
+    add_executable(snapshot-list-keys
+        tools/snapshot_list_keys.cpp
+        src/share_tracker.cpp
+        src/crypto.cpp
+        src/sha256_midstate.cpp
+        src/p2pool_share.cpp
+        src/network_config.cpp
+        src/p2p_log.cpp
+        src/rpc_client.cpp
+        src/work.cpp
+        src/share_verify.cpp
+        src/stratum_user.cpp
+        litecoin_scrypt/scrypt.c
+        external/x11hash/x11.c
+        external/x11hash/sha3/blake.c
+        external/x11hash/sha3/bmw.c
+        external/x11hash/sha3/groestl.c
+        external/x11hash/sha3/jh.c
+        external/x11hash/sha3/keccak.c
+        external/x11hash/sha3/skein.c
+        external/x11hash/sha3/luffa.c
+        external/x11hash/sha3/cubehash.c
+        external/x11hash/sha3/shavite.c
+        external/x11hash/sha3/simd.c
+        external/x11hash/sha3/echo.c
+        external/x11hash/sha3/aes_helper.c
+    )
+    target_include_directories(snapshot-list-keys PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
+        ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
+        ${OPENSSL_INCLUDE_DIR}
+        ${json_SOURCE_DIR}/single_include
+    )
+    target_link_libraries(snapshot-list-keys PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        Threads::Threads
+    )
 endif()
 if(WIN32)
     target_link_libraries(p2pool-cc PRIVATE ws2_32)

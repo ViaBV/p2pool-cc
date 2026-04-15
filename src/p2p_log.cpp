@@ -5,8 +5,47 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 
 namespace p2pool {
+
+namespace {
+std::recursive_mutex g_p2p_cerr_mtx;
+}
+
+P2pCerrLockGuard::P2pCerrLockGuard() { g_p2p_cerr_mtx.lock(); }
+P2pCerrLockGuard::~P2pCerrLockGuard() { g_p2p_cerr_mtx.unlock(); }
+
+/** Без захвата mutex — вызывать только из функций, которые уже держат g_p2p_cerr_mtx или пишут в локальный ostringstream. */
+static void hex_dump_lines_to(std::ostream& os, const uint8_t* buf, size_t len, size_t max_dump) {
+    if (!buf || len == 0) {
+        os << "  (empty)\n";
+        return;
+    }
+    const size_t n = std::min(len, max_dump);
+    os << std::hex << std::setfill('0');
+    for (size_t off = 0; off < n; off += 16) {
+        os << std::setw(4) << off << ":  ";
+        const size_t row = std::min(size_t(16), n - off);
+        for (size_t i = 0; i < 16; ++i) {
+            if (i < row)
+                os << std::setw(2) << static_cast<unsigned>(buf[off + i]);
+            else
+                os << "  ";
+            if (i == 7) os << "  ";
+            else if (i < 15) os << ' ';
+        }
+        os << "   ";
+        for (size_t i = 0; i < row; ++i) {
+            unsigned char c = buf[off + i];
+            os << (std::isprint(c) ? static_cast<char>(c) : '.');
+        }
+        os << '\n';
+    }
+    os << std::dec;
+    if (len > n) os << "  ... (" << (len - n) << " more bytes)\n";
+}
 
 static bool env_flag_on(const char* s) {
     if (!s || !s[0] || std::strcmp(s, "0") == 0) return false;
@@ -43,38 +82,19 @@ bool p2pool_validate_python_share_log_enabled() {
 
 void p2pool_log_p2p_frame(std::ostream& os, const char* direction, const char* cmd, const uint8_t* frame, size_t frame_len,
                           size_t max_dump) {
-    os << "[P2P] " << (direction ? direction : "?") << " cmd=" << (cmd && cmd[0] ? cmd : "(none)") << " wire_bytes=" << frame_len
-       << '\n';
-    p2pool_hex_dump_lines(os, frame, frame_len, max_dump);
+    std::lock_guard<std::recursive_mutex> lk(g_p2p_cerr_mtx);
+    std::ostringstream acc;
+    acc << "[P2P] " << (direction ? direction : "?") << " cmd=" << (cmd && cmd[0] ? cmd : "(none)") << " wire_bytes=" << frame_len
+        << '\n';
+    hex_dump_lines_to(acc, frame, frame_len, max_dump);
+    os << acc.str();
 }
 
 void p2pool_hex_dump_lines(std::ostream& os, const uint8_t* buf, size_t len, size_t max_dump) {
-    if (!buf || len == 0) {
-        os << "  (empty)\n";
-        return;
-    }
-    const size_t n = std::min(len, max_dump);
-    os << std::hex << std::setfill('0');
-    for (size_t off = 0; off < n; off += 16) {
-        os << std::setw(4) << off << ":  ";
-        const size_t row = std::min(size_t(16), n - off);
-        for (size_t i = 0; i < 16; ++i) {
-            if (i < row)
-                os << std::setw(2) << static_cast<unsigned>(buf[off + i]);
-            else
-                os << "  ";
-            if (i == 7) os << "  ";
-            else if (i < 15) os << ' ';
-        }
-        os << "   ";
-        for (size_t i = 0; i < row; ++i) {
-            unsigned char c = buf[off + i];
-            os << (std::isprint(c) ? static_cast<char>(c) : '.');
-        }
-        os << '\n';
-    }
-    os << std::dec;
-    if (len > n) os << "  ... (" << (len - n) << " more bytes)\n";
+    std::lock_guard<std::recursive_mutex> lk(g_p2p_cerr_mtx);
+    std::ostringstream acc;
+    hex_dump_lines_to(acc, buf, len, max_dump);
+    os << acc.str();
 }
 
 std::string uint256_hex_be(const uint256_t& h) {

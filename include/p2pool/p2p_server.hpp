@@ -42,6 +42,9 @@ public:
     uint32_t peerCount() const;
     uint32_t peerCountIn() const;
     uint32_t peerCountOut() const;
+    /** Открытые TCP к пирам (до уникального disp-адреса); для UI когда peerCount* ещё 0 во время handshake. */
+    uint32_t peerSocketCountIn() const;
+    uint32_t peerSocketCountOut() const;
     /** Как Python /peer_addresses: уникальные адреса через пробел (JSON-строка в WebInterface). */
     std::string peerAddressesSpaceSeparated() const;
     /** Start outbound connector thread (connects to bootstrap_peers). */

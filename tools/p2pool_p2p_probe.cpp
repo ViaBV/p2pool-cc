@@ -114,14 +114,20 @@ static std::vector<uint8_t> build_p2pool_version_payload(uint32_t protocol, uint
     return pl;
 }
 
+static void put_le32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xff);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xff);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xff);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xff);
+}
+
 static std::vector<uint8_t> build_frame(const uint8_t prefix[8], const char* cmd12, const std::vector<uint8_t>& payload) {
     uint8_t header[28]{};
     memcpy(header, prefix, 8);
     memset(header + 8, 0, 12);
     size_t clen = std::strlen(cmd12);
     memcpy(header + 8, cmd12, std::min(clen, size_t(12)));
-    uint32_t len = static_cast<uint32_t>(payload.size());
-    memcpy(header + 20, &len, 4);
+    put_le32(header + 20, static_cast<uint32_t>(payload.size()));
     uint8_t ck[32];
     if (payload.empty()) {
         static const uint8_t z[1] = {0};

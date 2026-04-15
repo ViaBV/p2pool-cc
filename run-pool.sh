@@ -1,7 +1,8 @@
 #!/bin/bash
 # Start p2pool-cc for the given network. Uses standard ports (Python p2pool) by default.
 # Usage: run-pool.sh <bitcoin|litecoin|bitcoincash|digibyte|dash>
-# Config: config/<net>.conf (rpc_user, rpc_password, address, optional: stratum_port, web_port, p2p_port, rpc_host, fallback_address, public_ip, stratum_difficulty, vardiff_target, vardiff_min, vardiff_max)
+# Config: config/<net>.conf (rpc_user, rpc_password, address, optional: stratum_port, web_port, p2p_port, rpc_host, rpc_port,
+#   fallback_address, public_ip, stratum_difficulty, vardiff_target, vardiff_min, vardiff_max, add_peer — можно несколько строк add_peer=HOST:PORT)
 # Кластер / public_ip / P2POOL_PUBLIC_IP: см. config/CLUSTER.md (одинаковый public_ip на разных машинах ломает исходящий bootstrap «к себе»).
 #
 # Опциональные переменные окружения (см. operator/POOL_START_COMMANDS.txt):
@@ -22,8 +23,9 @@ CONFIG="$DIR/config/${NET}.conf"
 [[ -x "$BIN" ]] || { echo "Binary not found: $BIN (run: cd $DIR/build && make)" >&2; exit 1; }
 [[ -f "$CONFIG" ]] || { echo "Config not found: $CONFIG" >&2; exit 1; }
 
-rpc_user= rpc_password= address= fallback_address= rpc_host= stratum_port= web_port= p2p_port= public_ip= stratum_difficulty=
+rpc_user= rpc_password= address= fallback_address= rpc_host= rpc_port= stratum_port= web_port= p2p_port= public_ip= stratum_difficulty=
 vardiff_target= vardiff_min= vardiff_max=
+add_peers=()
 while IFS= read -r line; do
   line="${line%%#*}"
   line="${line// /}"
@@ -37,6 +39,7 @@ while IFS= read -r line; do
       address) address="$val" ;;
       fallback_address) fallback_address="$val" ;;
       rpc_host) rpc_host="$val" ;;
+      rpc_port) rpc_port="$val" ;;
       stratum_port) stratum_port="$val" ;;
       web_port) web_port="$val" ;;
       p2p_port) p2p_port="$val" ;;
@@ -45,6 +48,7 @@ while IFS= read -r line; do
       vardiff_target) vardiff_target="$val" ;;
       vardiff_min) vardiff_min="$val" ;;
       vardiff_max) vardiff_max="$val" ;;
+      add_peer) [[ -n "$val" ]] && add_peers+=("$val") ;;
     esac
   fi
 done < "$CONFIG"
@@ -54,6 +58,7 @@ args=(--net "$NET" --address "$address")
 [[ -n "$rpc_password" ]] && args+=(--rpc-password "$rpc_password")
 [[ -n "$fallback_address" ]] && args+=(--fallback-address "$fallback_address")
 [[ -n "$rpc_host" ]] && args+=(--rpc-host "$rpc_host")
+[[ -n "$rpc_port" ]] && args+=(--rpc-port "$rpc_port")
 # Use standard ports (from network_config.cpp) unless overridden in config
 [[ -n "$stratum_port" ]] && args+=(--stratum-port "$stratum_port")
 [[ -n "$web_port" ]] && args+=(--web-port "$web_port")
@@ -65,5 +70,9 @@ args=(--net "$NET" --address "$address")
 [[ -n "$vardiff_target" ]] && export P2POOL_VARDIFF_TARGET="$vardiff_target"
 [[ -n "$vardiff_min" ]] && export P2POOL_VARDIFF_MIN="$vardiff_min"
 [[ -n "$vardiff_max" ]] && export P2POOL_VARDIFF_MAX="$vardiff_max"
+
+for ap in "${add_peers[@]}"; do
+  args+=(--add-peer "$ap")
+done
 
 exec "$BIN" "${args[@]}"

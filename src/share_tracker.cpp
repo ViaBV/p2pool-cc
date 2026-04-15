@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
-#include <algorithm>
 
 namespace p2pool {
 
@@ -619,6 +618,148 @@ void ShareTracker::setOnBestShareChanged(std::function<void()> cb) {
     on_best_share_changed_ = std::move(cb);
 }
 
+void ShareTracker::setSuppressTipRecompute(bool on) {
+    std::optional<uint256_t> old_best;
+    std::optional<uint256_t> new_best;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        suppress_tip_recompute_ = on;
+        if (!on) {
+            old_best = best_share_hash_;
+            changed = recomputeBestShareLocked();
+            new_best = best_share_hash_;
+            if (changed && new_best.has_value()) {
+                const size_t best_depth_now = chain_depth_unlocked_(*new_best);
+                const auto now = std::chrono::steady_clock::now();
+                best_depth_history_.push_back({now, best_depth_now});
+                while (best_depth_history_.size() > 512) best_depth_history_.pop_front();
+                while (!best_depth_history_.empty() &&
+                       std::chrono::duration_cast<std::chrono::seconds>(now - best_depth_history_.front().first).count() >
+                           1800) {
+                    best_depth_history_.pop_front();
+                }
+            }
+        }
+    }
+    if (!on && changed) {
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lk(best_changed_cb_mutex_);
+            cb = on_best_share_changed_;
+        }
+        if (cb) cb();
+    }
+}
+
+bool ShareTracker::recomputeBestShareLocked() {
+    const std::optional<uint256_t> before = best_share_hash_;
+    if (by_hash_.empty()) {
+        best_share_hash_.reset();
+        std::memset(best_abswork_, 0, sizeof(best_abswork_));
+        return before != best_share_hash_;
+    }
+
+    // Hashes that appear as someone else's previous_share (i.e. have a child in the tracker).
+    std::set<uint256_t> is_parent_of_some_share;
+    for (const auto& kv : parent_share_) {
+        if (!uint256_is_zero(kv.second))
+            is_parent_of_some_share.insert(kv.second);
+    }
+
+    struct TipCand {
+        uint256_t tip{};
+        size_t depth = 0;
+        bool has_aw = false;
+        uint8_t aw[16]{};
+    };
+    std::vector<TipCand> tips;
+    tips.reserve(by_hash_.size());
+    for (const auto& kv : by_hash_) {
+        const uint256_t& h = kv.first;
+        if (is_parent_of_some_share.count(h))
+            continue;
+        TipCand tc;
+        tc.tip = h;
+        tc.depth = chain_depth_unlocked_(h);
+        auto mit = meta_.find(h);
+        if (mit != meta_.end() && mit->second.has_abswork) {
+            tc.has_aw = true;
+            std::memcpy(tc.aw, mit->second.abswork, 16);
+        }
+        tips.push_back(tc);
+    }
+
+    auto pick_by_abswork_fallback = [&]() {
+        bool any = false;
+        uint256_t best_h{};
+        uint8_t best_aw[16]{};
+        for (const auto& mkv : meta_) {
+            if (!mkv.second.has_abswork) continue;
+            if (!any || cmp_abswork16(mkv.second.abswork, best_aw) > 0) {
+                any = true;
+                best_h = mkv.first;
+                std::memcpy(best_aw, mkv.second.abswork, 16);
+            }
+        }
+        if (any) {
+            best_share_hash_ = best_h;
+            std::memcpy(best_abswork_, best_aw, 16);
+        } else {
+            best_share_hash_ = by_hash_.begin()->first;
+            std::memset(best_abswork_, 0, sizeof(best_abswork_));
+            auto mit = meta_.find(*best_share_hash_);
+            if (mit != meta_.end() && mit->second.has_abswork)
+                std::memcpy(best_abswork_, mit->second.abswork, 16);
+        }
+    };
+
+    if (tips.empty()) {
+        pick_by_abswork_fallback();
+        return before != best_share_hash_;
+    }
+
+    size_t best_depth = 0;
+    for (const auto& t : tips)
+        best_depth = std::max(best_depth, t.depth);
+
+    std::vector<TipCand> tier;
+    for (const auto& t : tips) {
+        if (t.depth == best_depth)
+            tier.push_back(t);
+    }
+
+    size_t pick = 0;
+    for (size_t i = 1; i < tier.size(); ++i) {
+        const TipCand& a = tier[pick];
+        const TipCand& b = tier[i];
+        if (!a.has_aw && b.has_aw) {
+            pick = i;
+            continue;
+        }
+        if (a.has_aw && !b.has_aw)
+            continue;
+        if (!a.has_aw && !b.has_aw) {
+            if (b.tip < a.tip)
+                pick = i;
+            continue;
+        }
+        const int c = cmp_abswork16(b.aw, a.aw);
+        if (c > 0)
+            pick = i;
+        else if (c == 0 && b.tip < a.tip)
+            pick = i;
+    }
+
+    best_share_hash_ = tier[pick].tip;
+    std::memset(best_abswork_, 0, sizeof(best_abswork_));
+    auto mit = meta_.find(*best_share_hash_);
+    if (mit != meta_.end() && mit->second.has_abswork)
+        std::memcpy(best_abswork_, mit->second.abswork, 16);
+
+    return before != best_share_hash_;
+}
+
 bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
     uint64_t wire_share_type = 0;
     {
@@ -653,17 +794,16 @@ bool ShareTracker::add(const uint8_t* wire, size_t wire_len) {
                 ++parent_ref_total_;
                 if (by_hash_.find(meta.previous_share_hash) == by_hash_.end()) ++parent_ref_missing_;
             }
-            if (meta.has_abswork) {
-                if (!best_share_hash_.has_value() || cmp_abswork16(meta.abswork, best_abswork_) > 0) {
-                    memcpy(best_abswork_, meta.abswork, 16);
-                    best_share_hash_ = key;
-                }
-            }
         }
-        new_best = best_share_hash_;
-        best_changed = (old_best != new_best);
+        if (!suppress_tip_recompute_) {
+            best_changed = recomputeBestShareLocked();
+            new_best = best_share_hash_;
+        } else {
+            new_best = best_share_hash_;
+            best_changed = (old_best != new_best);
+        }
         depth_key = chain_depth_unlocked_(key);
-        if (new_best.has_value()) {
+        if (!suppress_tip_recompute_ && best_changed && new_best.has_value()) {
             const size_t best_depth_now = chain_depth_unlocked_(*new_best);
             const auto now = std::chrono::steady_clock::now();
             best_depth_history_.push_back({now, best_depth_now});

@@ -81,8 +81,15 @@ public:
 
     size_t size() const;
 
-    /** Best share by abswork (128-bit LE); empty if unknown. */
+    /**
+     * Best share: среди «кончиков» (шар, на которые никто не ссылается как на родителя), выбирается та,
+     * у которой максимальная длина непрерывной цепи родителей в трекере; при равной глубине — больший abswork.
+     * (Раньше: только max(abswork), что давало «голову» без родителей и depth=1.)
+     */
     std::optional<uint256_t> best_share_hash() const;
+
+    /** Подавить дорогой пересчёт best при массовой загрузке (снапшот); при выключении — один полный пересчёт. */
+    void setSuppressTipRecompute(bool on);
 
     /** Parent in sharechain (previous_share_hash); false if unknown or genesis. */
     bool get_parent(const uint256_t& share_hash, uint256_t& out_parent) const;
@@ -118,6 +125,9 @@ private:
     /** Like chain_depth() but caller must hold mutex_. */
     size_t chain_depth_unlocked_(const uint256_t& share_hash) const;
 
+    /** Пересчитать best_share_hash_ / best_abswork_ по длине цепи (mutex уже удержан). Возвращает, сменился ли best. */
+    bool recomputeBestShareLocked();
+
     const uint8_t* identifier_;
     uint32_t segwit_activation_version_{};
     mutable std::mutex mutex_;
@@ -131,6 +141,7 @@ private:
     uint64_t parent_ref_total_{0};
     uint64_t parent_ref_missing_{0};
     std::deque<std::pair<std::chrono::steady_clock::time_point, size_t>> best_depth_history_;
+    bool suppress_tip_recompute_{false};
 };
 
 /**

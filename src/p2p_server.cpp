@@ -8,6 +8,7 @@
 #ifndef _WIN32
 #include <ifaddrs.h>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #endif
 #include <cstring>
 #include <iostream>
@@ -27,6 +28,48 @@
 namespace p2pool {
 
 namespace {
+
+/** Wire little-endian (p2pool/jtoomim p2protocol: IntType LE, length field LE). */
+static void appendLE32(std::vector<uint8_t>& o, uint32_t v) {
+    o.push_back(static_cast<uint8_t>(v & 0xff));
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+    o.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+    o.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+}
+static void appendLE64(std::vector<uint8_t>& o, uint64_t v) {
+    for (int i = 0; i < 8; ++i) o.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+}
+/** Bitcoin / p2pool address_type port: IntType(16, 'big'). */
+static void appendBE16(std::vector<uint8_t>& o, uint16_t v) {
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+    o.push_back(static_cast<uint8_t>(v & 0xff));
+}
+static void putLE32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xff);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xff);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xff);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xff);
+}
+static uint32_t readLE32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+static uint64_t readLE64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+/** Max P2P payload (after header); oversize declared lengths are rejected before vector resize (bad_alloc / DoS). */
+static constexpr uint32_t kMaxP2pPayloadBytes = 32u * 1024u * 1024u;
+/** Packed "shares" / sharereply list: varint count can be hostile; cap reserve and loop iterations. */
+static constexpr uint64_t kMaxPackedShareListItems = 65536u;
+/** Single packed share wire slice upper bound (cont_len). */
+static constexpr uint64_t kMaxSinglePackedShareBytes = 4u * 1024u * 1024u;
+
+static bool env_flag_nonempty(const char* s) {
+    return s && s[0] && std::strcmp(s, "0") != 0;
+}
 
 static bool sub_version_suggests_python_p2pool(const std::string& sub) {
     if (sub.find("p2pool-cc") != std::string::npos) return false;
@@ -80,21 +123,26 @@ static void p2p_hex_dump(const char* direction, const std::string& cmd, const ui
     for (size_t i = 0; i < n; ++i)
         line << ((i % 32 == 0) ? "\n  " : " ") << std::setw(2) << static_cast<unsigned>(data[i]);
     if (len > n) line << "\n  ... (" << std::dec << (len - n) << " more bytes)";
-    std::cerr << line.str() << std::dec << std::endl;
+    line << std::dec << std::endl;
+    P2pCerrLockGuard lk;
+    std::cerr << line.str();
 }
 
 static void p2p_hex_dump_full_wire(const char* direction, const uint8_t* packet, size_t packet_len, size_t max_bytes = 256) {
     if (!p2pool_p2p_hex_legacy_enabled() || !packet || packet_len < 28) return;
-    std::cerr << "P2P_HEX " << direction << " wire_total=" << packet_len << " (prefix+cmd+len4+ck4+payload)\n";
+    std::ostringstream out;
+    out << "P2P_HEX " << direction << " wire_total=" << packet_len << " (prefix+cmd+len4+ck4+payload)\n";
     const size_t n = std::min(packet_len, max_bytes);
-    std::cerr << std::hex << std::setfill('0');
+    out << std::hex << std::setfill('0');
     for (size_t i = 0; i < n; ++i) {
-        if (i % 32 == 0) std::cerr << "  ";
-        std::cerr << std::setw(2) << static_cast<unsigned>(packet[i]) << (i + 1 < n ? " " : "");
-        if (i % 32 == 31) std::cerr << '\n';
+        if (i % 32 == 0) out << "  ";
+        out << std::setw(2) << static_cast<unsigned>(packet[i]) << (i + 1 < n ? " " : "");
+        if (i % 32 == 31) out << '\n';
     }
-    if (packet_len > n) std::cerr << "  ...\n";
-    std::cerr << std::dec;
+    if (packet_len > n) out << "  ...\n";
+    out << std::dec;
+    P2pCerrLockGuard lk;
+    std::cerr << out.str();
 }
 
 
@@ -130,14 +178,22 @@ static bool skip_bootstrap_dest_addr(const struct in_addr& addr) {
     return false;
 }
 
-bool readExactly(int fd, void* buf, size_t len) {
+/** On failure, if partial_out != nullptr, *partial_out = bytes already placed in buf. */
+static bool readExactly(int fd, void* buf, size_t len, size_t* partial_out) {
     auto* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
     while (len) {
         p2pool_ssize_t n = recv(fd, reinterpret_cast<char*>(p), static_cast<int>(len), 0);
-        if (n <= 0) return false;
-        p += n;
-        len -= n;
+        if (n <= 0) {
+            if (partial_out) *partial_out = got;
+            return false;
+        }
+        const size_t chunk = static_cast<size_t>(n);
+        got += chunk;
+        p += chunk;
+        len -= chunk;
     }
+    if (partial_out) *partial_out = got;
     return true;
 }
 
@@ -153,15 +209,23 @@ bool writeExactly(int fd, const void* buf, size_t len) {
 }
 
 static void appendVarintLocal(std::vector<uint8_t>& out, uint64_t v) {
-    if (v < 0xfd) { out.push_back(static_cast<uint8_t>(v)); return; }
+    if (v < 0xfd) {
+        out.push_back(static_cast<uint8_t>(v));
+        return;
+    }
     if (v <= 0xffff) {
         out.push_back(0xfd);
         out.push_back(static_cast<uint8_t>(v & 0xff));
         out.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
         return;
     }
-    out.push_back(0xfe);
-    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+    if (v <= 0xffffffffu) {
+        out.push_back(0xfe);
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+        return;
+    }
+    out.push_back(0xff);
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
 }
 
 static void appendVarStrLocal(std::vector<uint8_t>& out, const std::string& s) {
@@ -382,6 +446,16 @@ uint32_t P2pServer::peerCountOut() const {
     return static_cast<uint32_t>(uniq.size());
 }
 
+uint32_t P2pServer::peerSocketCountIn() const {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    return static_cast<uint32_t>(peer_fds_in_.size());
+}
+
+uint32_t P2pServer::peerSocketCountOut() const {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    return static_cast<uint32_t>(peer_fds_out_.size());
+}
+
 std::string P2pServer::peerAddressesSpaceSeparated() const {
     std::lock_guard<std::mutex> lock(peers_mutex_);
     std::set<std::string> uniq;
@@ -478,6 +552,13 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
         std::cerr << "[P2P] Connected to peer: " << peer_addr << ":" << peer_port
                   << (incoming ? " (incoming)" : " (outgoing)") << "\n";
     }
+#ifndef _WIN32
+    {
+        int one = 1;
+        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0 && p2pool_p2p_peer_diag_enabled())
+            std::cerr << "P2P: TCP_NODELAY failed: " << std::strerror(errno) << '\n';
+    }
+#endif
     if (!sendVersion(fd, peer_addr, peer_port, my_nonce_)) {
         std::cerr << "P2P: send version failed (fd closed or peer reset before handshake)" << std::endl;
         p2pool_close_socket(fd);
@@ -851,20 +932,62 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
 bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& payload, int& out_err) {
     out_err = 0;
     uint8_t buf[8 + 12 + 4 + 4];
-    if (!readExactly(fd, buf, sizeof(buf))) { out_err = 1; return false; }  // 1=recv
-    if (memcmp(buf, net_->p2p_prefix.data(), 8) != 0) { out_err = 2; return false; }  // 2=prefix
+    size_t got_hdr = 0;
+    if (!readExactly(fd, buf, sizeof(buf), &got_hdr)) {
+        out_err = 1;  // 1=recv / EOF before full header
+        if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX"))) {
+            P2pCerrLockGuard loglk;
+            if (got_hdr == 0)
+                std::cerr << "[P2P] handshake recv: peer closed TCP before any header byte (0/28); our version may have been rejected or peer sent nothing\n";
+            else {
+                std::cerr << "[P2P] partial header recv_bytes=" << got_hdr << " compact_hex=" << hex_prefix64_compact(buf, got_hdr) << '\n';
+                p2pool_hex_dump_lines(std::cerr, buf, got_hdr, 96);
+            }
+        }
+        return false;
+    }
+    if (memcmp(buf, net_->p2p_prefix.data(), 8) != 0) {
+        out_err = 2;  // 2=prefix
+        if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX"))) {
+            P2pCerrLockGuard loglk;
+            std::cerr << "[P2P] bad PREFIX (expected " << hex_prefix64_compact(net_->p2p_prefix.data(), 8) << ") got first 8 bytes "
+                      << hex_prefix64_compact(buf, 8) << " first28=" << hex_prefix64_compact(buf, sizeof(buf)) << '\n';
+            p2pool_hex_dump_lines(std::cerr, buf, sizeof(buf), sizeof(buf));
+        }
+        return false;
+    }
     command.assign(reinterpret_cast<char*>(buf + 8), 12);
     size_t nul = command.find('\0');
     if (nul != std::string::npos) command.resize(nul);
-    uint32_t len;
-    memcpy(&len, buf + 20, 4);
-    if (len > 8000000) { out_err = 3; return false; }  // 3=length
+    const uint32_t len = readLE32(buf + 20);
+    if (len > kMaxP2pPayloadBytes) {
+        out_err = 3;  // 3=length
+        return false;
+    }
     payload.resize(len);
-    if (len && !readExactly(fd, payload.data(), len)) { out_err = 4; return false; }  // 4=payload read
+    size_t got_pl = 0;
+    if (len && !readExactly(fd, payload.data(), len, &got_pl)) {
+        out_err = 4;  // 4=payload read
+        if (got_pl > 0 && (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX")))) {
+            P2pCerrLockGuard loglk;
+            std::cerr << "[P2P] partial payload cmd=\"" << command << "\" declared_len=" << len << " recv_bytes=" << got_pl << '\n';
+            p2pool_hex_dump_lines(std::cerr, payload.data(), got_pl, 128);
+        }
+        return false;
+    }
     uint8_t checksum[4];
     memcpy(checksum, buf + 24, 4);
     auto hash = sha256d(payload.data(), payload.size());
-    if (memcmp(hash.data(), checksum, 4) != 0) { out_err = 5; return false; }  // 5=checksum
+    if (memcmp(hash.data(), checksum, 4) != 0) {
+        out_err = 5;  // 5=checksum
+        if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled() || env_flag_nonempty(std::getenv("P2POOL_P2P_HANDSHAKE_HEX"))) {
+            P2pCerrLockGuard loglk;
+            std::cerr << "[P2P] checksum mismatch cmd=\"" << command << "\" payload_len=" << payload.size() << " wire_checksum=" << hex_prefix64_compact(checksum, 4)
+                      << " computed=" << hex_prefix64_compact(hash.data(), 4) << '\n';
+            if (!payload.empty()) p2pool_hex_dump_lines(std::cerr, payload.data(), std::min(payload.size(), size_t(160)), 160);
+        }
+        return false;
+    }
     if (p2pool_p2p_msglog_enabled()) {
         std::vector<uint8_t> frame(28 + payload.size());
         memcpy(frame.data(), buf, 28);
@@ -872,16 +995,13 @@ bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& 
         p2pool_log_p2p_frame(std::cerr, "IN", command.c_str(), frame.data(), frame.size());
     }
     if ((p2pool_p2p_msglog_enabled() || p2pool_p2p_trace_enabled()) && command == "version" && payload.size() >= 72) {
-        uint32_t pv = 0;
-        uint64_t psvc = 0;
-        memcpy(&pv, payload.data(), 4);
-        memcpy(&psvc, payload.data() + 4, 8);
+        const uint32_t pv = readLE32(payload.data());
+        const uint64_t psvc = readLE64(payload.data() + 4);
         uint16_t peer_adv_p2p = 0;
         if (payload.size() >= 64) {
             peer_adv_p2p = static_cast<uint16_t>((static_cast<uint16_t>(payload[62]) << 8) | static_cast<uint16_t>(payload[63]));
         }
-        uint64_t nonce_le = 0;
-        memcpy(&nonce_le, payload.data() + 64, 8);
+        const uint64_t nonce_le = readLE64(payload.data() + 64);
         size_t vpos = 72;
         uint64_t slen = 0;
         std::string psub = "(parse err)";
@@ -894,6 +1014,7 @@ bool P2pServer::readMessage(int fd, std::string& command, std::vector<uint8_t>& 
         std::vector<uint8_t> full(28 + payload.size());
         memcpy(full.data(), buf, 28);
         if (!payload.empty()) memcpy(full.data() + 28, payload.data(), payload.size());
+        P2pCerrLockGuard loglk;
         std::cerr << "[P2P] RECV version:\n";
         p2pool_hex_dump_lines(std::cerr, full.data(), full.size(), 64);
     }
@@ -929,35 +1050,34 @@ bool P2pServer::sendVersion(int fd, const std::string& peer_addr, uint16_t peer_
     };
 
     std::vector<uint8_t> pl;
-    uint32_t v = net_->protocol_version;
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4);
-    uint64_t services = 0;
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&services), reinterpret_cast<uint8_t*>(&services) + 8);
+    const uint32_t v = net_->protocol_version;
+    appendLE32(pl, v);
+    const uint64_t services = 0;
+    appendLE64(pl, services);
 
     // addr_to
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&services), reinterpret_cast<uint8_t*>(&services) + 8);
+    appendLE64(pl, services);
     push_ipv4_mapped(pl, peer_addr);
-    uint16_t port_be = htons(peer_port);
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&port_be), reinterpret_cast<uint8_t*>(&port_be) + 2);
+    appendBE16(pl, peer_port);
 
     // addr_from (must not be 127.0.0.1 for most public peers — match Python getHost().host)
     const std::string my_ip = p2p_addr_from_my_ipv4(fd);
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&services), reinterpret_cast<uint8_t*>(&services) + 8);
+    appendLE64(pl, services);
     push_ipv4_mapped(pl, my_ip);
-    uint16_t my_port_be = htons(port_);
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&my_port_be), reinterpret_cast<uint8_t*>(&my_port_be) + 2);
-    uint64_t nonce = (nonce_override != 0) ? nonce_override : my_nonce_;
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&nonce), reinterpret_cast<uint8_t*>(&nonce) + 8);
+    appendBE16(pl, port_);
+    const uint64_t nonce = (nonce_override != 0) ? nonce_override : my_nonce_;
+    appendLE64(pl, nonce);
     // VarStr like Python p2pool.__version__ (VarInt length + bytes). Логи пиров: client version.
     const char* sv = std::getenv("P2POOL_SUB_VERSION");
     std::string sub = (sv && sv[0]) ? std::string(sv) : (std::string("p2pool-cc/0.1.0 ") + net_->name);
     if (sub.size() > 512) sub.resize(512);
     appendVarStrLocal(pl, sub);
-    uint32_t mode = 1;
-    pl.insert(pl.end(), reinterpret_cast<uint8_t*>(&mode), reinterpret_cast<uint8_t*>(&mode) + 4);
+    appendLE32(pl, 1u);  // mode = 1 (legacy compatibility, jtoomim p2p.py)
     // best_share_hash: advertise current best if available, else None (32 zero bytes).
+    // P2POOL_P2P_VERSION_NO_BEST=1 — не слать best в первом кадре (обход старых/кастомных пиров, где разбор хвоста ломает handshake).
     bool pushed_best = false;
-    if (tracker_) {
+    const bool omit_best = env_flag_nonempty(std::getenv("P2POOL_P2P_VERSION_NO_BEST"));
+    if (!omit_best && tracker_) {
         auto best = tracker_->best_share_hash();
         if (best.has_value()) {
             pl.insert(pl.end(), best->begin(), best->end());
@@ -977,23 +1097,21 @@ bool P2pServer::sendVersion(int fd, const std::string& peer_addr, uint16_t peer_
                   << (pushed_best ? "" : " (genesis / empty chain)") << '\n';
     }
     if (p2pool_p2p_msglog_enabled() || p2pool_p2p_trace_enabled()) {
-        const uint16_t adv_from = ntohs(my_port_be);
-        const uint16_t addr_to_remote_tcp = ntohs(port_be);
         std::cerr << "[P2P] OUT version: protocol=" << v << " services=0"
-                  << " addr_to_tcp_port=" << addr_to_remote_tcp << " (peer's TCP endpoint)"
-                  << " addr_from=" << my_ip << ":" << adv_from << " (our P2P listen port, must match " << port_ << ")"
-                  << " sub_version=\"" << sub << "\"\n";
+                  << " addr_to_tcp_port=" << peer_port << " (peer's TCP endpoint)"
+                  << " addr_from=" << my_ip << ":" << port_ << " (our P2P listen port, must match " << port_ << ")"
+                  << " sub_version=\"" << sub << "\" omit_best=" << (omit_best ? "1" : "0") << "\n";
     }
     return sendPacket(fd, "version", pl.data(), pl.size());
 }
 
 bool P2pServer::sendPacket(int fd, const std::string& command, const uint8_t* payload, size_t payload_len) {
+    if (payload_len > kMaxP2pPayloadBytes) return false;
     uint8_t header[28];
     memcpy(header, net_->p2p_prefix.data(), 8);
     memset(header + 8, 0, 12);
     memcpy(header + 8, command.c_str(), std::min(command.size(), size_t(12)));
-    uint32_t len = static_cast<uint32_t>(payload_len);
-    memcpy(header + 20, &len, 4);
+    putLE32(header + 20, static_cast<uint32_t>(payload_len));
     uint256_t h;
     if (payload_len > 0) {
         h = sha256d(payload, payload_len);
@@ -1009,6 +1127,7 @@ bool P2pServer::sendPacket(int fd, const std::string& command, const uint8_t* pa
     if (p2pool_p2p_msglog_enabled())
         p2pool_log_p2p_frame(std::cerr, "OUT", command.c_str(), packet.data(), packet.size());
     if (p2pool_p2p_trace_enabled() && command == "version") {
+        P2pCerrLockGuard loglk;
         std::cerr << "[P2P] SENT version:\n";
         p2pool_hex_dump_lines(std::cerr, packet.data(), packet.size(), 64);
     }
@@ -1050,8 +1169,17 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         if (iv != peer_sub_version_by_fd_.end()) sub_ver = iv->second;
     }
     const bool peer_is_python = sub_version_suggests_python_p2pool(sub_ver);
-    if (n > 0 && p2pool_p2p_peer_diag_enabled() && fd >= 0)
-        std::cerr << "[P2P] Received shares from " << (peer_plain.empty() ? "?" : peer_plain) << ", count=" << n << '\n';
+    const size_t payload_remain = (len > pos) ? (len - pos) : 0;
+    uint64_t n_loop = n;
+    const uint64_t max_items_from_wire = static_cast<uint64_t>(payload_remain / 3u);  // min type varint + len varint + 1 byte body
+    if (n_loop > max_items_from_wire) n_loop = max_items_from_wire;
+    if (n_loop > kMaxPackedShareListItems) n_loop = kMaxPackedShareListItems;
+    if (n_loop != n && (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_share_wire_diag_enabled())) {
+        std::cerr << "[P2P] ingestPackedShareList: clamped declared count=" << n << " to " << n_loop
+                  << " (payload_remain=" << payload_remain << " peer=" << (peer_plain.empty() ? "?" : peer_plain) << ")\n";
+    }
+    if (n_loop > 0 && p2pool_p2p_peer_diag_enabled() && fd >= 0)
+        std::cerr << "[P2P] Received shares from " << (peer_plain.empty() ? "?" : peer_plain) << ", count=" << n_loop << '\n';
     size_t added = 0;
     std::map<uint256_t, int> best_lineage_dist;
     if (tracker_) {
@@ -1074,7 +1202,7 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         int distance = 1000000;  // lower is better
     };
     std::vector<InboundPackedShare> inbound_items;
-    inbound_items.reserve(static_cast<size_t>(n));
+    if (n_loop > 0) inbound_items.reserve(static_cast<size_t>(n_loop));
     auto readVarint = [&]() -> uint64_t {
         if (pos >= len) return 0;
         uint8_t b = payload[pos++];
@@ -1085,11 +1213,18 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
         return 0;
     };
     size_t rejected = 0;
-    for (uint64_t i = 0; i < n && pos < len; ++i) {
+    for (uint64_t i = 0; i < n_loop && pos < len; ++i) {
         if (pos >= len) break;
         size_t item_start = pos;
         uint64_t type_val = readVarint();
         uint64_t cont_len = readVarint();
+        if (cont_len > kMaxSinglePackedShareBytes) {
+            if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_share_wire_diag_enabled()) {
+                std::cerr << "[P2P] ingestPackedShareList: absurd cont_len=" << cont_len << " from peer="
+                          << (peer_plain.empty() ? "?" : peer_plain) << " (drop rest)\n";
+            }
+            break;
+        }
         if (pos + cont_len > len) {
             if (p2pool_p2p_share_wire_diag_enabled()) {
                 std::string pl;
@@ -1226,11 +1361,12 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
             std::cerr << "  Coinbase valid: not_checked (full coinbase not re-run on P2P ingest path)\n";
         }
         if (pm_ok && !prev_all_zero && !parent_known) {
-            std::cerr << "[TRACKER] Parent missing: hash=" << uint256_hex_be(pm.previous_share_hash)
-                      << ", requesting from peers\n";
+            if (p2pool_p2p_peer_diag_enabled()) {
+                std::cerr << "[TRACKER] Parent missing: hash=" << uint256_hex_be(pm.previous_share_hash)
+                          << ", requesting from peers\n";
+            }
             enqueueShareRequest(pm.previous_share_hash, 1);
         }
-        std::cout << "[DIAG] P2P_IN path: calling tracker->add for received share" << std::endl;
         const bool was_requested = [this, &key]() {
             std::lock_guard<std::mutex> lk(peers_mutex_);
             return recent_share_requests_.find(key) != recent_share_requests_.end();
@@ -1264,7 +1400,6 @@ void P2pServer::ingestPackedShareList(const uint8_t* payload, size_t len, size_t
                 std::cerr << "  Overall: REJECTED (tracker did not accept)\n";
             continue;
         }
-        std::cout << "[DIAG] P2P_IN path: tracker->add returned true (share stored)" << std::endl;
         if (was_requested) {
             std::cerr << "[P2P] Received requested share: hash=" << uint256_hex_be(key) << ", added=YES\n";
         }
@@ -1836,16 +1971,23 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
 bool P2pServer::parseVersion(const std::vector<uint8_t>& payload, uint32_t& version_out, uint64_t& nonce_out, std::string& sub_version_out, uint256_t* best_share_hash_out) {
     const size_t min_fixed = 4 + 8 + 26 + 26 + 8;  // 72: version, services, addr_to, addr_from, nonce
     if (payload.size() < min_fixed) return false;
-    memcpy(&version_out, payload.data(), 4);
-    memcpy(&nonce_out, payload.data() + 4 + 8 + 26 + 26, 8);
+    version_out = readLE32(payload.data());
+    nonce_out = readLE64(payload.data() + 64);
     size_t pos = min_fixed;
     uint64_t sub_len = 0;
     if (!readVarintLocal(payload.data(), payload.size(), pos, sub_len)) return false;
-    if (sub_len > 4096 || pos + sub_len + 4 + 32 > payload.size()) return false;
+    if (sub_len > 4096 || pos + sub_len > payload.size()) return false;
     sub_version_out.assign(payload.begin() + pos, payload.begin() + pos + static_cast<size_t>(sub_len));
     pos += static_cast<size_t>(sub_len);
-    if (best_share_hash_out)
-        memcpy(best_share_hash_out->data(), payload.data() + pos + 4, 32);
+    /* mode (uint32 LE) + best_share_hash (IntType(256) LE / PossiblyNone); tolerate missing tail or extra trailing bytes (jtoomim ignore_trailing_payload-style). */
+    if (best_share_hash_out) {
+        memset(best_share_hash_out->data(), 0, 32);
+        if (pos + 4 <= payload.size()) {
+            pos += 4;  // mode (ignored; expected 1)
+            if (pos + 32 <= payload.size())
+                memcpy(best_share_hash_out->data(), payload.data() + pos, 32);
+        }
+    }
     return true;
 }
 

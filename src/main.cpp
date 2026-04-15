@@ -53,8 +53,11 @@ static void printUsage(const char* prog) {
     std::cerr << "  Env: P2POOL_STRATUM_MSG=1  Verbose Stratum (connect, authorize, submit, difficulty, P2Pool wire)\n";
     std::cerr << "  Env: P2POOL_BLOCK_LOG=1  Log [BLOCK] Block found in P2P share! / Stratum (hash, height, block_target)\n";
     std::cerr << "  Env: P2POOL_PAYOUT_LOG=1  Log [PAYOUT] PPLNS window: depth=…, max_shares=…, participants=…\n";
+    std::cerr << "  Env: P2POOL_UI_PAYOUT_MAX_SHARES=N  Main web /stats payout preview walks at most N shares (64–8640, default 384; avoids UI stalls under P2P)\n";
     std::cerr << "  Env: P2POOL_P2P_MSG=1 | P2POOL_P2P_SHARE_DETAIL=1  P2P frame hex / [P2P IN|OUT] shares wire diagnostics\n";
     std::cerr << "  Env: P2POOL_P2P_PEER_DIAG=1  Per-peer [P2P] connect / handshake / share send lines\n";
+    std::cerr << "  Env: P2POOL_P2P_HANDSHAKE_HEX=1  Hex dump on bad PREFIX / partial recv / checksum mismatch (first frames)\n";
+    std::cerr << "  Env: P2POOL_P2P_VERSION_NO_BEST=1  Omit best_share_hash in outbound version (compat with picky peers)\n";
     std::cerr << "  Env: P2POOL_VALIDATE_PYTHON=1  [VALIDATE] blocks for peers detected as Python p2pool\n";
     std::cerr << "  Env: P2POOL_WIRE_COMPARE=1  Compare last local broadcast share vs inbound Python wire (hex diff)\n";
 }
@@ -77,6 +80,20 @@ static double maxRssMbLimit() {
     if (!e || !*e) return 0.0;
     const double v = std::atof(e);
     return (std::isfinite(v) && v > 64.0) ? v : 0.0;
+}
+
+/** Max shares to walk for main-page payout preview in setStats (full PPLNS for real blocks stays in ShareTracker). */
+static int uiStatsPayoutMaxSharesWalk() {
+    if (const char* e = std::getenv("P2POOL_UI_PAYOUT_MAX_SHARES")) {
+        const int v = std::atoi(e);
+        if (v >= 64 && v <= 8640) return v;
+    }
+    return 384;
+}
+
+static bool uiStatsPayoutPreviewEnabled() {
+    const char* e = std::getenv("P2POOL_UI_PAYOUT_PREVIEW");
+    return e && e[0] == '1';
 }
 
 static bool writeShareSnapshot(const std::string& path, const ShareTracker& tracker) {
@@ -244,7 +261,9 @@ int main(int argc, char* argv[]) {
     ShareTracker share_tracker(net->identifier.data(), net->p2pool_segwit_activation_version);
     const std::string share_snapshot_file = shareSnapshotPath();
     if (!share_snapshot_file.empty()) {
+        share_tracker.setSuppressTipRecompute(true);
         const size_t loaded = readShareSnapshot(share_snapshot_file, share_tracker);
+        share_tracker.setSuppressTipRecompute(false);
         std::cerr << "[SNAPSHOT] loaded shares=" << loaded << " from " << share_snapshot_file << '\n';
     }
     work_builder.setShareTracker(&share_tracker);
@@ -436,8 +455,13 @@ int main(int argc, char* argv[]) {
         s.coinbase_value_sats = stratum.getLastCoinbaseValueSats();
         s.pool_payout_address = work_config.payout_address;
         if (s.pool_payout_address.empty()) s.pool_payout_address = work_config.fallback_address;
-        s.current_payouts = get_current_payouts_coins(share_tracker, share_tracker.best_share_hash(),
-                                                     stratum.getLastTemplateBitsCompact(), s.coinbase_value_sats, net, 8640);
+        if (uiStatsPayoutPreviewEnabled()) {
+            s.current_payouts = get_current_payouts_coins(share_tracker, share_tracker.best_share_hash(),
+                                                         stratum.getLastTemplateBitsCompact(), s.coinbase_value_sats, net,
+                                                         uiStatsPayoutMaxSharesWalk());
+        } else {
+            s.current_payouts.clear();
+        }
         {
             const auto gpool = estimate_sharechain_global_pool(share_tracker, share_tracker.best_share_hash(), net);
             s.sharechain_global_pool_hashrate_hs = gpool.pool_hashrate_hs;
@@ -452,6 +476,8 @@ int main(int argc, char* argv[]) {
         s.p2p_peers = p2p.peerCount();
         s.p2p_peers_in = p2p.peerCountIn();
         s.p2p_peers_out = p2p.peerCountOut();
+        s.p2p_peer_sockets_in = p2p.peerSocketCountIn();
+        s.p2p_peer_sockets_out = p2p.peerSocketCountOut();
         {
             const auto sch = p2p.getSchedulerStats();
             s.scheduler_queue_depth = sch.queue_depth;
@@ -468,13 +494,19 @@ int main(int argc, char* argv[]) {
         s.sharechain_orphan_ratio = share_tracker.getOrphanRatio();
         s.sharechain_best_depth = static_cast<uint64_t>(share_tracker.getBestDepth());
         s.sharechain_depth_growth_rate = share_tracker.getDepthGrowthRate();
-        std::cerr << "[OBSERVE] queue_depth=" << s.scheduler_queue_depth
-                  << " pending=" << s.scheduler_pending_requests
-                  << " backfill_sent=" << s.scheduler_backfill_sent
-                  << " success=" << s.scheduler_backfill_success << '\n';
-        std::cerr << "[OBSERVE] orphan_ratio=" << s.sharechain_orphan_ratio
-                  << " best_depth=" << s.sharechain_best_depth
-                  << " growth=" << s.sharechain_depth_growth_rate << "/s\n";
+        /* Do not log on every HTTP /stats build — floods journal and slows responses when P2POOL_OBSERVABILITY=1. */
+        static std::chrono::steady_clock::time_point last_observe_log{};
+        const auto now_ob = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now_ob - last_observe_log).count() >= 15) {
+            last_observe_log = now_ob;
+            std::cerr << "[OBSERVE] queue_depth=" << s.scheduler_queue_depth
+                      << " pending=" << s.scheduler_pending_requests
+                      << " backfill_sent=" << s.scheduler_backfill_sent
+                      << " success=" << s.scheduler_backfill_success << '\n';
+            std::cerr << "[OBSERVE] orphan_ratio=" << s.sharechain_orphan_ratio
+                      << " best_depth=" << s.sharechain_best_depth
+                      << " growth=" << s.sharechain_depth_growth_rate << "/s\n";
+        }
         s.uptime_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
         s.daemon_synced = daemon_synced_cache.load();
         {
@@ -740,10 +772,17 @@ int main(int argc, char* argv[]) {
         const double rss_limit_mb = maxRssMbLimit();
         while (!stop) {
             std::this_thread::sleep_for(std::chrono::seconds(15));
-            const auto t0 = std::chrono::steady_clock::now();
-            auto j = work_builder.fetchJob();
-            const auto t1 = std::chrono::steady_clock::now();
-            const double gbt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const uint32_t live_sessions = stratum.authorizedSessionCount();
+            const uint32_t live_connections = stratum.connectionCount();
+            std::optional<StratumJob> j;
+            double gbt_ms = -1.0;
+            // Avoid heavy job rebuild work while pool is idle (no miners connected).
+            if (live_sessions > 0 || live_connections > 0) {
+                const auto t0 = std::chrono::steady_clock::now();
+                j = work_builder.fetchJob();
+                const auto t1 = std::chrono::steady_clock::now();
+                gbt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            }
             MetricsHistory::Sample sample;
             sample.unix_time = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
@@ -751,7 +790,7 @@ int main(int argc, char* argv[]) {
             sample.rpc_gbt_ms = work_builder.lastRpcGetBlockTemplateMs();
             sample.rss_mb = currentRssMb();
             sample.p2p_total = p2p.peerCount();
-            sample.stratum_authorized = stratum.authorizedSessionCount();
+            sample.stratum_authorized = live_sessions;
             metrics_history.record(sample);
             if (rss_limit_mb > 0.0 && sample.rss_mb > rss_limit_mb) {
                 std::cerr << "[GUARD] RSS limit exceeded: rss_mb=" << sample.rss_mb

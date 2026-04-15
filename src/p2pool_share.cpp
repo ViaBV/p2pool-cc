@@ -490,13 +490,15 @@ static uint256_t ref_hash_bytes(const uint8_t* ident8, const std::vector<uint8_t
  * Consecutive shares backward from cur that exist in the tracker (same traversal as PPLNS payout loops).
  * Parent pointers can reference missing ancestors; counting only stored shares fixes max_shares vs payout walk.
  */
-static int sharechain_stored_depth_backward(const ShareTracker& tracker, uint256_t cur) {
+/** Backward count of consecutive stored shares from cur. If stop_after_depth > 0, stop once d reaches it (true depth >= that value). */
+static int sharechain_stored_depth_backward(const ShareTracker& tracker, uint256_t cur, int stop_after_depth = 0) {
     int d = 0;
     for (;;) {
         if (uint256_is_zero(cur)) break;
         StoredShare sw;
         if (!tracker.get(cur, sw)) break;
         ++d;
+        if (stop_after_depth > 0 && d >= stop_after_depth) return stop_after_depth;
         uint256_t p{};
         if (!tracker.get_parent(cur, p)) {
             ShareChainMeta m{};
@@ -642,7 +644,17 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             BIGNUM* numer = BN_CTX_get(ctx);
             BN_mul(numer, gap_div, w_scr, ctx);
             BN_div(numer, nullptr, numer, att_bn, ctx);
-            if (!weights.count(scr)) weights[scr] = BN_new();
+            if (!weights.count(scr)) {
+                BIGNUM* b = BN_new();
+                if (!b) {
+                    free_weights();
+                    BN_CTX_end(ctx);
+                    BN_CTX_free(ctx);
+                    return std::nullopt;
+                }
+                BN_zero(b);
+                weights[scr] = b;
+            }
             BN_add(weights[scr], weights[scr], numer);
             BN_copy(total_w, bn_desired_w);
             BIGNUM* don_add = BN_CTX_get(ctx);
@@ -652,7 +664,17 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
             BN_CTX_end(ctx);
             break;
         }
-        if (!weights.count(scr)) weights[scr] = BN_new();
+        if (!weights.count(scr)) {
+            BIGNUM* b = BN_new();
+            if (!b) {
+                free_weights();
+                BN_CTX_end(ctx);
+                BN_CTX_free(ctx);
+                return std::nullopt;
+            }
+            BN_zero(b);
+            weights[scr] = b;
+        }
         BN_add(weights[scr], weights[scr], w_scr);
         BN_add(total_w, total_w, tw2);
         BN_add(total_don, total_don, dw2);
@@ -1277,10 +1299,11 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
     if (!net || !best_opt.has_value() || subsidy_sats <= 0 || chain_bits_compact == 0) return out;
 
     const uint256_t best = *best_opt;
-    const int height = sharechain_stored_depth_backward(tracker, best);
+    const int rcl = static_cast<int>(net->p2pool.real_chain_length);
+    const int depth_stop = (max_shares_cap >= 0) ? (std::min(max_shares_cap, rcl) + 1) : 0;
+    const int height = sharechain_stored_depth_backward(tracker, best, depth_stop);
     if (height <= 0) return out;
 
-    const int rcl = static_cast<int>(net->p2pool.real_chain_length);
     const int max_shares = (max_shares_cap >= 0) ? std::min(height, std::min(max_shares_cap, rcl)) : std::min(height, rcl);
     if (max_shares <= 0) return out;
 
@@ -1368,12 +1391,32 @@ std::map<std::string, double> get_current_payouts_coins(const ShareTracker& trac
             BIGNUM* numer = BN_CTX_get(ctx);
             BN_mul(numer, gap_div, w_scr, ctx);
             BN_div(numer, nullptr, numer, att_bn, ctx);
-            if (!weights.count(scr)) weights[scr] = BN_new();
+            if (!weights.count(scr)) {
+                BIGNUM* b = BN_new();
+                if (!b) {
+                    free_weights();
+                    BN_CTX_end(ctx);
+                    BN_CTX_free(ctx);
+                    return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
+                }
+                BN_zero(b);
+                weights[scr] = b;
+            }
             BN_add(weights[scr], weights[scr], numer);
             BN_copy(total_w, bn_desired_w);
             break;
         }
-        if (!weights.count(scr)) weights[scr] = BN_new();
+        if (!weights.count(scr)) {
+            BIGNUM* b = BN_new();
+            if (!b) {
+                free_weights();
+                BN_CTX_end(ctx);
+                BN_CTX_free(ctx);
+                return get_current_payouts_coins_simple(tracker, best_opt, subsidy_sats, net, max_shares);
+            }
+            BN_zero(b);
+            weights[scr] = b;
+        }
         BN_add(weights[scr], weights[scr], w_scr);
         BN_add(total_w, total_w, tw2);
         uint256_t parent{};
@@ -1481,28 +1524,16 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
     if (!net || !best_opt.has_value()) return out;
 
     const uint256_t best = *best_opt;
-    const int height = sharechain_stored_depth_backward(tracker, best);
-    if (height < 10) return out;
-
     const uint32_t sp = net->p2pool.share_period_sec ? net->p2pool.share_period_sec : 30u;
     const int max_lb = static_cast<int>(3600u / sp);
-    const int lookbehind = std::min(height, max_lb);
+    if (max_lb < 2) return out;
+    /* One ShareTracker lock via get_chain — avoids thousands of get/get_parent round-trips that stall HTTP under P2P load. */
+    const size_t fetch_n = static_cast<size_t>(std::max(max_lb + 1, 12));
+    const std::vector<StoredShare> chain = tracker.get_chain(best, fetch_n, {});
+    const int L = static_cast<int>(chain.size());
+    if (L < 10) return out;
+    const int lookbehind = std::min(L, max_lb);
     if (lookbehind < 2) return out;
-
-    std::vector<uint256_t> hashes;
-    hashes.reserve(static_cast<size_t>(lookbehind));
-    uint256_t cur = best;
-    for (int i = 0; i < lookbehind; ++i) {
-        StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
-        hashes.push_back(cur);
-        uint256_t p{};
-        if (!tracker.get_parent(cur, p)) break;
-        if (uint256_is_zero(p)) break;
-        cur = p;
-    }
-    const int L = static_cast<int>(hashes.size());
-    if (L < 2) return out;
 
     uint32_t ts_newest = 0;
     uint32_t ts_oldest = 0;
@@ -1510,11 +1541,10 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
     double sum_doa_diff = 0.0;
     int stale_count = 0;
 
-    for (int idx = 0; idx < L; ++idx) {
-        StoredShare sw;
-        if (!tracker.get(hashes[static_cast<size_t>(idx)], sw)) continue;
+    for (int idx = 0; idx < lookbehind; ++idx) {
+        const StoredShare& sw = chain[static_cast<size_t>(idx)];
         ShareChainMeta meta{};
-        (void)tracker.get_meta(hashes[static_cast<size_t>(idx)], meta);
+        (void)share_wire_parse_meta(sw.data(), sw.size(), meta, net->p2pool_segwit_activation_version);
         uint32_t ts = 0;
         (void)share_wire_extract_min_header_timestamp(sw.data(), sw.size(), &ts);
 
@@ -1527,7 +1557,7 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
 
         const double ddiff = share_compact_to_bitcoin_difficulty(sbits);
         if (idx == 0) ts_newest = ts;
-        if (idx == L - 1) ts_oldest = ts;
+        if (idx == lookbehind - 1) ts_oldest = ts;
         sum_all_diff += ddiff;
         if (meta.stale_info != 0) ++stale_count;
         if (meta.stale_info == 254) sum_doa_diff += ddiff;
@@ -1539,7 +1569,7 @@ SharechainGlobalPoolEstimate estimate_sharechain_global_pool(const ShareTracker&
     constexpr double k2p32 = 4294967296.0;
     const double line_hs = sum_all_diff * k2p32 / dt;
     const double stale_prop =
-        static_cast<double>(stale_count) / (static_cast<double>(L) + static_cast<double>(stale_count));
+        static_cast<double>(stale_count) / (static_cast<double>(lookbehind) + static_cast<double>(stale_count));
     double pool_hs = line_hs;
     if (stale_prop < 1.0 - 1e-12 && stale_prop >= 0.0) pool_hs = line_hs / (1.0 - stale_prop);
 
@@ -1591,18 +1621,23 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
 
     const int64_t now = static_cast<int64_t>(::time(nullptr));
     const int64_t cutoff = now - 86400 - 180;
-    uint256_t cur = best;
-    constexpr size_t kMaxWalk = 200000;
-    size_t walk_iters = 0;
+    constexpr size_t kMaxWalkHard = 200000;
+    size_t walk_limit = 24576;
+    if (const char* e = std::getenv("P2POOL_MINER_HASHRATE_WALK_MAX")) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(e, &end, 10);
+        if (end != e && v >= 512ul && v <= kMaxWalkHard) walk_limit = static_cast<size_t>(v);
+    }
+    /* Single get_chain holds ShareTracker::mutex_ once — per-share get/get_parent caused HTTP timeouts under P2P ingest. */
+    const std::vector<StoredShare> chain = tracker.get_chain(best, std::min(walk_limit, kMaxWalkHard), {});
+    const size_t walk_iters = chain.size();
     size_t ts_missing_or_zero = 0;
     size_t detail_logs = 0;
     const char* ms_env = std::getenv("P2POOL_MINER_STATS");
     const bool miner_stats_verbose =
         ms_env && ms_env[0] == '1' && (ms_env[1] == '\0' || ms_env[1] == ' ');
-    for (size_t iter = 0; iter < kMaxWalk; ++iter) {
-        ++walk_iters;
-        StoredShare sw;
-        if (!tracker.get(cur, sw)) break;
+    for (size_t iter = 0; iter < chain.size(); ++iter) {
+        const StoredShare& sw = chain[iter];
         uint32_t ts32 = 0;
         const bool have_ts = share_wire_extract_min_header_timestamp(sw.data(), sw.size(), &ts32);
         const int64_t ts_raw = static_cast<int64_t>(ts32);
@@ -1612,7 +1647,7 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
         const int64_t ts_effective = (have_ts && ts_raw > 0) ? ts_raw : now;
 
         ShareChainMeta meta{};
-        (void)tracker.get_meta(cur, meta);
+        (void)share_wire_parse_meta(sw.data(), sw.size(), meta, net->p2pool_segwit_activation_version);
         const bool is_doa = (meta.stale_info == 254);
 
         if (!is_doa) {
@@ -1634,18 +1669,6 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
                 }
             }
         }
-
-        uint256_t parent{};
-        if (!tracker.get_parent(cur, parent)) break;
-        bool pz = true;
-        for (int j = 0; j < 32; ++j) {
-            if (parent[static_cast<size_t>(j)] != 0) {
-                pz = false;
-                break;
-            }
-        }
-        if (pz) break;
-        cur = parent;
     }
 
     if (miner_stats_verbose) {
