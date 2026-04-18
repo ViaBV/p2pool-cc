@@ -4,10 +4,19 @@
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <iostream>
+#include <random>
 #include <utility>
+
+using json = nlohmann::json;
 
 namespace p2pool {
 
@@ -26,11 +35,63 @@ std::string ensure_line(std::string line)
 	return line;
 }
 
+std::string hex_encode4(const std::string& bin)
+{
+	static const char* h = "0123456789abcdef";
+	std::string out;
+	out.reserve(bin.size() * 2);
+	for (unsigned char c : bin) {
+		out += h[c >> 4];
+		out += h[c & 0xf];
+	}
+	return out;
+}
+
+std::string random_extranonce1_bin()
+{
+	std::string en1(4, '\0');
+	std::random_device rd;
+	std::mt19937 gen(rd());
+	std::uniform_int_distribution<unsigned> dist(0, 255);
+	for (int i = 0; i < 4; ++i)
+		en1[i] = static_cast<char>(dist(gen));
+	return en1;
+}
+
+bool parse_fixed_diff_hint(const std::string& text, double& out_diff)
+{
+	const size_t plus = text.rfind('+');
+	if (plus == std::string::npos || plus + 1 >= text.size())
+		return false;
+	const std::string tail = text.substr(plus + 1);
+	for (char c : tail) {
+		if ((c >= '0' && c <= '9') || c == '.')
+			continue;
+		return false;
+	}
+	const double d = std::atof(tail.c_str());
+	if (!(d > 0.0) || !std::isfinite(d))
+		return false;
+	out_diff = d;
+	return true;
+}
+
+bool is_hex_string(const std::string& s)
+{
+	if (s.empty() || (s.size() & 1u))
+		return false;
+	for (unsigned char c : s) {
+		if (std::isxdigit(static_cast<int>(c)) == 0)
+			return false;
+	}
+	return true;
+}
+
 } // namespace
 
 class StratumAsioServer::Session {
 public:
-	enum class State { SUBSCRIBE, AUTHORIZED, ACTIVE };
+	enum class State { INIT, SUBSCRIBE, AUTHORIZED, ACTIVE };
 
 	Session(StratumAsioServer* server, asio::ip::tcp::socket socket)
 		: server_(server)
@@ -40,12 +101,16 @@ public:
 
 	void start()
 	{
-		// Skeleton: treat connection as ACTIVE so broadcast_job reaches raw TCP testers (e.g. nc).
-		state_ = State::ACTIVE;
+		state_ = State::INIT;
 		do_read();
 	}
 
 	State state() const { return state_; }
+
+	void send_json(const json& j)
+	{
+		enqueue_write(j.dump() + "\n");
+	}
 
 	void close_socket()
 	{
@@ -64,6 +129,13 @@ public:
 	}
 
 private:
+	void send_line_sync(const std::string& line)
+	{
+		asio::error_code ec;
+		asio::write(socket_, asio::buffer(line), ec);
+		(void)ec;
+	}
+
 	void do_read()
 	{
 		asio::async_read_until(socket_, asio::dynamic_buffer(read_buf_), '\n',
@@ -76,9 +148,157 @@ private:
 			server_->request_detach(this);
 			return;
 		}
+
+		std::string line = read_buf_;
 		read_buf_.clear();
-		// Later: parse Stratum, drive SUBSCRIBE → AUTHORIZED → ACTIVE, post mining.submit to worker_pool_.
+		while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+			line.pop_back();
+
+		json j;
+		try {
+			j = json::parse(line);
+		} catch (const json::exception&) {
+			json err;
+			err["id"] = nullptr;
+			err["error"] = "parse error";
+			send_line_sync(err.dump() + "\n");
+			server_->request_detach(this);
+			return;
+		}
+
+		process_message(std::move(j));
 		do_read();
+	}
+
+	void process_message(json j)
+	{
+		const std::string method = j.value("method", "");
+		json response;
+		response["jsonrpc"] = "2.0";
+		if (j.contains("id"))
+			response["id"] = j["id"];
+		else
+			response["id"] = nullptr;
+
+		if (method.empty()) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+
+		if (method != "mining.subscribe" && method != "mining.authorize" && method != "mining.submit") {
+			response["error"] = "method not found";
+			send_json(response);
+			return;
+		}
+
+		if (!j.contains("params") || !j["params"].is_array()) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+		const json& params = j["params"];
+
+		if (method == "mining.subscribe")
+			handle_subscribe(std::move(response), params);
+		else if (method == "mining.authorize")
+			handle_authorize(std::move(response), params);
+		else
+			handle_submit(std::move(response), params);
+	}
+
+	void handle_subscribe(json response, const json& params)
+	{
+		if (state_ != State::INIT) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+		if (params.empty() || !params[0].is_string()) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+
+		extranonce1_bin_ = random_extranonce1_bin();
+		session_id_ = hex_encode4(extranonce1_bin_);
+		difficulty_ = server_->clamp_share_difficulty(server_->share_difficulty_);
+
+		json pair_sd = json::array({"mining.set_difficulty", "p2pool_sd"});
+		json pair_nt = json::array({"mining.notify", "p2pool_nt"});
+		json pairs_row = json::array({pair_sd, pair_nt});
+		json result = json::array({pairs_row, session_id_, extranonce2_bytes_});
+		response["result"] = result;
+		state_ = State::SUBSCRIBE;
+		send_json(response);
+	}
+
+	void handle_authorize(json response, const json& params)
+	{
+		if (state_ != State::SUBSCRIBE) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+		if (params.size() < 2 || !params[0].is_string() || !params[1].is_string()) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+
+		worker_name_ = params[0].get<std::string>();
+		const std::string& pass = params[1].get<std::string>();
+		difficulty_ = server_->clamp_share_difficulty(server_->share_difficulty_);
+		double fixed_hint = 0.0;
+		if (parse_fixed_diff_hint(worker_name_, fixed_hint) || parse_fixed_diff_hint(pass, fixed_hint))
+			difficulty_ = server_->clamp_share_difficulty(fixed_hint);
+
+		state_ = State::AUTHORIZED;
+		response["result"] = true;
+		send_json(response);
+		server_->set_difficulty(*this, difficulty_);
+	}
+
+	void handle_submit(json response, const json& params)
+	{
+		if (state_ != State::AUTHORIZED) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+		if (params.size() < 5 || !params[0].is_string() || !params[1].is_string() || !params[2].is_string()
+			|| !params[3].is_string() || !params[4].is_string()) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+
+		last_submit_worker_ = params[0].get<std::string>();
+		last_submit_job_id_ = params[1].get<std::string>();
+		last_submit_extranonce2_ = params[2].get<std::string>();
+		last_submit_ntime_ = params[3].get<std::string>();
+		last_submit_nonce_ = params[4].get<std::string>();
+		if (params.size() >= 6 && params[5].is_string())
+			last_submit_version_ = params[5].get<std::string>();
+		else
+			last_submit_version_.clear();
+
+		if (!is_hex_string(last_submit_extranonce2_) || !is_hex_string(last_submit_ntime_)
+			|| !is_hex_string(last_submit_nonce_)) {
+			response["error"] = "invalid params";
+			send_json(response);
+			return;
+		}
+
+		// Stage 4: validate via SubmitHandler on worker_pool_; response must follow real result.
+		Session* self = this;
+		asio::post(server_->worker_pool_, [self]() {
+			(void)self;
+			// placeholder — heavy work will run here
+		});
+
+		response["result"] = true;
+		send_json(response);
 	}
 
 	void do_write()
@@ -107,27 +327,74 @@ private:
 
 	StratumAsioServer* server_{nullptr};
 	asio::ip::tcp::socket socket_;
-	State state_{State::SUBSCRIBE};
+	State state_{State::INIT};
 	std::string worker_name_;
 	double difficulty_{1.0};
 	std::string session_id_;
+	std::string extranonce1_bin_;
+	static constexpr int extranonce2_bytes_ = 4;
 	std::string read_buf_;
 	std::deque<std::string> write_queue_;
 	bool write_in_progress_{false};
+
+	friend class StratumAsioServer;
+
+	std::string last_submit_worker_;
+	std::string last_submit_job_id_;
+	std::string last_submit_extranonce2_;
+	std::string last_submit_ntime_;
+	std::string last_submit_nonce_;
+	std::string last_submit_version_;
 };
 
-StratumAsioServer::StratumAsioServer(uint16_t port, SubmitHandler submit_handler)
+StratumAsioServer::StratumAsioServer(uint16_t port, SubmitHandler submit_handler, double share_difficulty)
 	: io_context_()
 	, worker_pool_(default_worker_threads())
 	, acceptor_(io_context_, asio::ip::tcp::endpoint(asio::ip::tcp::v4(), port))
 	, submit_handler_(std::move(submit_handler))
 	, port_(port)
+	, share_difficulty_((share_difficulty > 0.0 && share_difficulty <= 1e12) ? share_difficulty : 1.0)
 {
 }
 
 StratumAsioServer::~StratumAsioServer()
 {
 	stop();
+}
+
+double StratumAsioServer::clamp_share_difficulty(double difficulty) const
+{
+	if (!std::isfinite(difficulty) || difficulty <= 0.0)
+		return 1.0;
+	double d = difficulty;
+	double vmin = 1e-6;
+	double vmax = 1e12;
+	if (const char* e = std::getenv("P2POOL_VARDIFF_MIN")) {
+		const double v = std::atof(e);
+		if (std::isfinite(v) && v > 0.0)
+			vmin = v;
+	}
+	if (const char* e = std::getenv("P2POOL_VARDIFF_MAX")) {
+		const double v = std::atof(e);
+		if (std::isfinite(v) && v > 0.0)
+			vmax = v;
+	}
+	if (d < vmin)
+		d = vmin;
+	if (d > vmax)
+		d = vmax;
+	return d;
+}
+
+void StratumAsioServer::set_difficulty(StratumAsioServer::Session& session, double difficulty)
+{
+	session.difficulty_ = difficulty;
+	json msg;
+	msg["id"] = nullptr;
+	msg["jsonrpc"] = "2.0";
+	msg["method"] = "mining.set_difficulty";
+	msg["params"] = json::array({difficulty});
+	session.send_json(msg);
 }
 
 void StratumAsioServer::start()
@@ -216,7 +483,7 @@ void StratumAsioServer::broadcast_job(const std::string& job_json)
 	asio::post(io_context_, [this, line = std::move(line)]() mutable {
 		std::lock_guard<std::mutex> lock(sessions_mutex_);
 		for (auto& s : sessions_) {
-			if (s->state() != Session::State::ACTIVE)
+			if (s->state() == Session::State::INIT)
 				continue;
 			s->enqueue_write(std::string(line));
 		}
