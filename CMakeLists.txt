@@ -18,6 +18,10 @@ find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
 
+# Stratum Asio migration (Linux): standalone Asio (header-only) + Threads.
+# Boost.Asio is not required; equivalent API for later StratumAsioServer.
+option(P2POOL_USE_STANDALONE_ASIO "Fetch standalone Asio for Stratum/tests" ON)
+
 add_executable(p2pool-cc
     src/compat_diag.cpp
     src/main.cpp
@@ -69,6 +73,39 @@ target_link_libraries(p2pool-cc PRIVATE
     CURL::libcurl
     Threads::Threads
 )
+
+option(P2POOL_BUILD_TESTS "Build p2pool-cc unit tests (ctest)" ON)
+if(P2POOL_BUILD_TESTS)
+    enable_testing()
+    add_executable(p2pool-test-thread-pool tests/test_thread_pool.cpp)
+    target_include_directories(p2pool-test-thread-pool PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(p2pool-test-thread-pool PRIVATE Threads::Threads)
+    add_test(NAME thread_pool COMMAND p2pool-test-thread-pool)
+
+    if(P2POOL_USE_STANDALONE_ASIO)
+        FetchContent_Declare(asio_standalone
+            GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
+            GIT_TAG asio-1-30-2
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_GetProperties(asio_standalone)
+        if(NOT asio_standalone_POPULATED)
+            FetchContent_Populate(asio_standalone)
+        endif()
+        add_library(p2pool_standalone_asio INTERFACE)
+        target_include_directories(p2pool_standalone_asio INTERFACE
+            ${asio_standalone_SOURCE_DIR}/asio/include
+        )
+        target_compile_definitions(p2pool_standalone_asio INTERFACE ASIO_STANDALONE)
+        target_link_libraries(p2pool_standalone_asio INTERFACE Threads::Threads)
+
+        add_executable(asio_echo_server tests/asio_echo_server.cpp)
+        target_link_libraries(asio_echo_server PRIVATE p2pool_standalone_asio)
+        add_test(NAME asio_echo_server COMMAND asio_echo_server --self-test)
+    endif()
+endif()
 
 if(NOT WIN32)
     add_executable(p2pool-p2p-probe tools/p2pool_p2p_probe.cpp)
