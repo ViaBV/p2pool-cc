@@ -22,6 +22,46 @@ find_package(Threads REQUIRED)
 # Boost.Asio is not required; equivalent API for later StratumAsioServer.
 option(P2POOL_USE_STANDALONE_ASIO "Fetch standalone Asio for Stratum/tests" ON)
 
+if(P2POOL_USE_STANDALONE_ASIO)
+    FetchContent_Declare(asio_standalone
+        GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
+        GIT_TAG asio-1-30-2
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(asio_standalone)
+    if(NOT asio_standalone_POPULATED)
+        FetchContent_Populate(asio_standalone)
+    endif()
+    add_library(p2pool_standalone_asio INTERFACE)
+    target_include_directories(p2pool_standalone_asio INTERFACE
+        ${asio_standalone_SOURCE_DIR}/asio/include
+    )
+    target_compile_definitions(p2pool_standalone_asio INTERFACE ASIO_STANDALONE)
+    target_link_libraries(p2pool_standalone_asio INTERFACE Threads::Threads)
+endif()
+
+add_library(p2pool_core INTERFACE)
+target_include_directories(p2pool_core INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
+    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
+    ${OPENSSL_INCLUDE_DIR}
+    ${json_SOURCE_DIR}/single_include
+)
+target_link_libraries(p2pool_core INTERFACE
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    CURL::libcurl
+    Threads::Threads
+)
+
+set(P2POOL_CC_STRATUM_ASIO_SRC "")
+if(NOT WIN32 AND P2POOL_USE_STANDALONE_ASIO)
+    list(APPEND P2POOL_CC_STRATUM_ASIO_SRC src/stratum_asio.cpp)
+endif()
+
 add_executable(p2pool-cc
     src/compat_diag.cpp
     src/main.cpp
@@ -55,24 +95,14 @@ add_executable(p2pool-cc
     external/x11hash/sha3/simd.c
     external/x11hash/sha3/echo.c
     external/x11hash/sha3/aes_helper.c
+    ${P2POOL_CC_STRATUM_ASIO_SRC}
 )
 
-target_include_directories(p2pool-cc PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/litecoin_scrypt
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash
-    ${CMAKE_CURRENT_SOURCE_DIR}/external/x11hash/sha3
-    ${OPENSSL_INCLUDE_DIR}
-    ${json_SOURCE_DIR}/single_include
-)
-
-target_link_libraries(p2pool-cc PRIVATE
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    CURL::libcurl
-    Threads::Threads
-)
+target_link_libraries(p2pool-cc PRIVATE p2pool_core)
+if(NOT WIN32 AND P2POOL_USE_STANDALONE_ASIO)
+    target_link_libraries(p2pool-cc PRIVATE p2pool_standalone_asio)
+    target_compile_definitions(p2pool-cc PRIVATE P2POOL_HAVE_STANDALONE_ASIO=1)
+endif()
 
 option(P2POOL_BUILD_TESTS "Build p2pool-cc unit tests (ctest)" ON)
 if(P2POOL_BUILD_TESTS)
@@ -85,22 +115,6 @@ if(P2POOL_BUILD_TESTS)
     add_test(NAME thread_pool COMMAND p2pool-test-thread-pool)
 
     if(P2POOL_USE_STANDALONE_ASIO)
-        FetchContent_Declare(asio_standalone
-            GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
-            GIT_TAG asio-1-30-2
-            GIT_SHALLOW TRUE
-        )
-        FetchContent_GetProperties(asio_standalone)
-        if(NOT asio_standalone_POPULATED)
-            FetchContent_Populate(asio_standalone)
-        endif()
-        add_library(p2pool_standalone_asio INTERFACE)
-        target_include_directories(p2pool_standalone_asio INTERFACE
-            ${asio_standalone_SOURCE_DIR}/asio/include
-        )
-        target_compile_definitions(p2pool_standalone_asio INTERFACE ASIO_STANDALONE)
-        target_link_libraries(p2pool_standalone_asio INTERFACE Threads::Threads)
-
         add_executable(asio_echo_server tests/asio_echo_server.cpp)
         target_link_libraries(asio_echo_server PRIVATE p2pool_standalone_asio)
         add_test(NAME asio_echo_server COMMAND asio_echo_server --self-test)
