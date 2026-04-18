@@ -70,6 +70,7 @@ add_executable(p2pool-cc
     src/network_config.cpp
     src/rpc_client.cpp
     src/stratum_server.cpp
+    src/stratum_submit_shared.cpp
     src/work.cpp
     src/share_verify.cpp
     src/crypto.cpp

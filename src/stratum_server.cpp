@@ -1,9 +1,14 @@
 #include "p2pool/stratum_server.hpp"
+#include "p2pool/stratum_submit_shared.hpp"
 #include "p2pool/share_verify.hpp"
 #include "p2pool/crypto.hpp"
 #include "p2pool/types.hpp"
 #include "p2pool/stratum_user.hpp"
 #include "p2pool/socket_win.h"
+#ifdef _WIN32
+#else
+#  include <netinet/tcp.h>
+#endif
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <cstring>
@@ -206,6 +211,10 @@ StratumServer::StratumServer(uint16_t port, SubmitHandler handler, double share_
         vardiff_max_diff_ = vardiff_force_start_diff_;
     vardiff_max_diff_ = std::min(vardiff_max_diff_, vardiff_max_for_mrr_);
     share_difficulty_ = clampDifficultyForCompatibility(share_difficulty_);
+    if (const char* mc = std::getenv("P2POOL_STRATUM_MAX_CLIENTS")) {
+        const long v = std::strtol(mc, nullptr, 10);
+        if (v > 0) max_stratum_clients_ = static_cast<uint32_t>(std::min<long>(v, 4294967295L));
+    }
 }
 
 void StratumServer::setJob(const StratumJob& job) {
@@ -273,7 +282,7 @@ void StratumServer::run() {
         p2pool_close_socket(fd);
         return;
     }
-    listen(fd, 5);
+    listen(fd, 512);
     listener_fd_ = fd;
     std::cout << "Stratum listening on port " << port_ << std::endl;
 
@@ -311,7 +320,20 @@ void StratumServer::cleanupSession(int client_fd) {
 }
 
 void StratumServer::handleClient(int client_fd) {
-    connection_count_++;
+    {
+        const uint32_t slot = connection_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (max_stratum_clients_ > 0 && slot > max_stratum_clients_) {
+            connection_count_.fetch_sub(1, std::memory_order_relaxed);
+            if (stratumMsgEnabled())
+                std::cerr << "[STRATUM] Reject connection: limit max_stratum_clients=" << max_stratum_clients_
+                          << std::endl;
+            return;
+        }
+    }
+    {
+        int one = 1;
+        (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    }
     const std::string peer = stratumPeerLabel(client_fd);
     if (stratumMsgEnabled())
         std::cerr << "[STRATUM] Miner connected from " << peer << " fd=" << client_fd << std::endl;
@@ -334,7 +356,7 @@ void StratumServer::handleClient(int client_fd) {
         }
     }
     cleanupSession(client_fd);
-    connection_count_--;
+    connection_count_.fetch_sub(1, std::memory_order_relaxed);
     if (stratumMsgEnabled())
         std::cerr << "[STRATUM] Miner disconnected fd=" << client_fd << " peer=" << peer << std::endl;
 }
@@ -780,154 +802,28 @@ bool StratumServer::handleSubmit(int client_fd, const std::string& worker, const
         job = it->second;
     }
 
-    for (char c : extranonce2) {
-        if (!std::isxdigit(static_cast<unsigned char>(c)))
-            return rej("extranonce2 invalid", "non-hex character present");
-    }
-    if ((extranonce2.size() & 1u) != 0u)
-        return rej("extranonce2 invalid", "odd hex length=" + std::to_string(extranonce2.size()));
-    std::string coinb_nonce = hexDecode(extranonce2);
-    if (coinb_nonce.size() != extranonce2_bytes_) {
-        return rej("extranonce2 invalid",
-                   "expected_bytes=" + std::to_string(extranonce2_bytes_) + ", got_bytes=" + std::to_string(coinb_nonce.size()));
-    }
-    {
-        const std::string submit_key = worker + "|" + job_id + "|" + extranonce2 + "|" + ntime + "|" + nonce;
+    StratumSubmitWorkerContext ctx;
+    ctx.job = std::move(job);
+    ctx.worker = worker;
+    ctx.job_id = job_id;
+    ctx.extranonce1_bin = extranonce1_bin;
+    ctx.extranonce2_hex = extranonce2;
+    ctx.ntime_hex = ntime;
+    ctx.nonce_hex = nonce;
+    ctx.session_share_difficulty = session_diff;
+    ctx.extranonce2_bytes = extranonce2_bytes_;
+    ctx.recent_submit_keys = &recent_submit_keys_;
+    ctx.recent_submit_keys_mutex = &session_mutex_;
+    ctx.stratum_rejected_total = &stratum_rejected_shares_total_;
+    ctx.after_dedup_hook = [this, client_fd] { recordSubmitAttemptForUi(client_fd); };
+    ctx.on_reject_hook = [this, client_fd] {
         std::lock_guard<std::mutex> lock(session_mutex_);
-        if (!recent_submit_keys_.insert(submit_key).second)
-            return rej("duplicate share", "same job_id/extranonce2/ntime/nonce already seen");
-        if (recent_submit_keys_.size() > 200000) recent_submit_keys_.clear();
-    }
-    recordSubmitAttemptForUi(client_fd);
-
-    std::string coinbase = hexDecode(job.coinb1) + extranonce1_bin + coinb_nonce + hexDecode(job.coinb2);
-    auto cb_hash = sha256d(coinbase);
-
-    auto calc_merkle = [&](bool raw_branch_bytes, uint256_t& out_root) -> bool {
-        uint256_t merkle_root = cb_hash;
-        size_t index = 0;
-        for (size_t i = 0; i < job.merkle_branch.size(); ++i) {
-            uint256_t branch_hash{};
-            if (raw_branch_bytes) {
-                std::string branch_bin = hexDecode(job.merkle_branch[i]);
-                if (branch_bin.size() != 32) return false;
-                std::copy(branch_bin.begin(), branch_bin.end(), branch_hash.begin());
-            } else {
-                branch_hash = uint256_from_hex(job.merkle_branch[i]);
-            }
-            uint8_t combined[64];
-            if ((index >> i) & 1) {
-                std::copy(branch_hash.begin(), branch_hash.end(), combined);
-                std::copy(merkle_root.begin(), merkle_root.end(), combined + 32);
-            } else {
-                std::copy(merkle_root.begin(), merkle_root.end(), combined);
-                std::copy(branch_hash.begin(), branch_hash.end(), combined + 32);
-            }
-            merkle_root = sha256d(combined, 64);
-        }
-        out_root = merkle_root;
-        return true;
+        auto it = fd_stat_.find(client_fd);
+        if (it != fd_stat_.end()) it->second.rejected_submit_count += 1;
     };
-
-    uint32_t nonce_be = 0, ntime_be = 0, nonce_le = 0, ntime_le = 0;
-    const bool ok_be = parseHex32BE(nonce, nonce_be) && parseHex32BE(ntime, ntime_be);
-    const bool ok_le = parseHex32LE(nonce, nonce_le) && parseHex32LE(ntime, ntime_le);
-    if (!ok_be && !ok_le)
-        return rej("nonce out of range",
-                   "failed to parse nonce/ntime as 32-bit hex; nonce=" + nonce + ", ntime=" + ntime);
-
-    auto make_header = [&](const uint256_t& merkle_root_v, uint32_t ntime_v, uint32_t nonce_v) {
-        BlockHeader h{};
-        h.version = job.version;
-        h.nonce = nonce_v;
-        h.timestamp = ntime_v;
-        h.bits = job.nbits;
-        h.prev_block = uint256_from_hex_le(job.prev_hash_be);
-        h.merkle_root = merkle_root_v;
-        return h;
-    };
-
-    bool meets_target = false;
-    bool any_share_target = false;
-    bool captured_diag = false;
-    std::string diag_hash_be;
-    std::string diag_hash_le;
-    std::string diag_target_hex;
-    bool diag_compare_ok = false;
-    for (int branch_mode = 0; branch_mode < 2; ++branch_mode) {
-        uint256_t mr{};
-        if (!calc_merkle(branch_mode == 0, mr)) continue;
-        if (ok_be) {
-            BlockHeader h = make_header(mr, ntime_be, nonce_be);
-            uint8_t hb[80];
-            serialize_block_header_80(h, hb);
-            auto ph = pow_hash(job.pow_algo_override ? *job.pow_algo_override : PowAlgo::SHA256D, hb);
-            if (session_diff > 0.0) {
-                const bool share_ok_local = hash_meets_stratum_share_target(ph, session_diff);
-                if (share_ok_local) any_share_target = true;
-                if (!captured_diag) {
-                    captured_diag = true;
-                    diag_hash_be = uint256_to_hex(ph);
-                    uint256_t rev{};
-                    for (int i = 0; i < 32; ++i) rev[static_cast<size_t>(i)] = ph[static_cast<size_t>(31 - i)];
-                    diag_hash_le = uint256_to_hex(rev);
-                    diag_target_hex = stratum_share_target_hex(session_diff);
-                    diag_compare_ok = share_ok_local;
-                }
-            }
-            std::string block_hex = buildBlockHex(job, extranonce1_bin, extranonce2, h);
-            if (submit_handler_(h, worker, job, extranonce1_bin, extranonce2, block_hex, session_diff)) {
-                meets_target = true;
-                std::cout << "[DIAG] Share validation: meets_target=" << (meets_target ? 1 : 0)
-                          << ", diff=" << session_diff << std::endl;
-                if (stratumMsgEnabled())
-                    std::cerr << "[STRATUM] Share ACCEPTED (handler returned true): user=\"" << worker << "\" job_id="
-                              << job_id << " session_difficulty=" << session_diff << std::endl;
-                recordAcceptedShare(client_fd, worker, session_diff);
-                return true;
-            }
-        }
-        if (ok_le) {
-            BlockHeader h = make_header(mr, ntime_le, nonce_le);
-            uint8_t hb[80];
-            serialize_block_header_80(h, hb);
-            auto ph = pow_hash(job.pow_algo_override ? *job.pow_algo_override : PowAlgo::SHA256D, hb);
-            if (session_diff > 0.0) {
-                const bool share_ok_local = hash_meets_stratum_share_target(ph, session_diff);
-                if (share_ok_local) any_share_target = true;
-                if (!captured_diag) {
-                    captured_diag = true;
-                    diag_hash_be = uint256_to_hex(ph);
-                    uint256_t rev{};
-                    for (int i = 0; i < 32; ++i) rev[static_cast<size_t>(i)] = ph[static_cast<size_t>(31 - i)];
-                    diag_hash_le = uint256_to_hex(rev);
-                    diag_target_hex = stratum_share_target_hex(session_diff);
-                    diag_compare_ok = share_ok_local;
-                }
-            }
-            std::string block_hex = buildBlockHex(job, extranonce1_bin, extranonce2, h);
-            if (submit_handler_(h, worker, job, extranonce1_bin, extranonce2, block_hex, session_diff)) {
-                meets_target = true;
-                std::cout << "[DIAG] Share validation: meets_target=" << (meets_target ? 1 : 0)
-                          << ", diff=" << session_diff << std::endl;
-                if (stratumMsgEnabled())
-                    std::cerr << "[STRATUM] Share ACCEPTED (handler returned true): user=\"" << worker << "\" job_id="
-                              << job_id << " session_difficulty=" << session_diff << std::endl;
-                recordAcceptedShare(client_fd, worker, session_diff);
-                return true;
-            }
-        }
-    }
-    std::cout << "[DIAG] Share validation: meets_target=" << (meets_target ? 1 : 0) << ", diff=" << session_diff << std::endl;
-    if (captured_diag && session_diff > 0.0) {
-        std::cout << "[DIAG] Target calculation: required_diff=" << session_diff << ", target_hex=" << diag_target_hex
-                  << std::endl;
-        std::cout << "[DIAG] Share hash (BE): " << diag_hash_be << ", hash (LE): " << diag_hash_le << std::endl;
-        std::cout << "[DIAG] Comparison: share_hash <= target = " << (diag_compare_ok ? "true" : "false") << std::endl;
-    }
-    if (!any_share_target)
-        return rej("target not met", "share_diff=<computed_hash did not reach session target>, required_diff=" + std::to_string(session_diff));
-    return rej("pow_or_validate_failed");
+    const bool ok = stratum_submit_worker_run(submit_handler_, std::move(ctx));
+    if (ok) recordAcceptedShare(client_fd, worker, session_diff);
+    return ok;
 }
 
 std::string StratumServer::buildBlockHex(const StratumJob& job, const std::string& extranonce1_bin,

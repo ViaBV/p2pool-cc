@@ -1,5 +1,7 @@
 #include "p2pool/stratum_asio.hpp"
 
+#include "p2pool/stratum_submit_shared.hpp"
+
 #include <asio/post.hpp>
 #include <asio/read_until.hpp>
 #include <asio/write.hpp>
@@ -7,13 +9,17 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <iostream>
+#include <mutex>
 #include <random>
+#include <sstream>
 #include <utility>
 
 using json = nlohmann::json;
@@ -87,17 +93,73 @@ bool is_hex_string(const std::string& s)
 	return true;
 }
 
+static constexpr double kMaxDiffChangeRatio = 2.0;
+static constexpr size_t kRecentShareWindow = 5;
+static constexpr double kIgnoreIntervalOverSec = 60.0;
+static constexpr double kWeakMinerDefaultMaxDiff = 5242.0;
+
+double weak_miner_max_diff_guard()
+{
+	static double v = []() {
+		const char* e = std::getenv("P2POOL_VARDIFF_WEAK_MAX_DIFF");
+		if (!e || !*e)
+			return kWeakMinerDefaultMaxDiff;
+		const double x = std::atof(e);
+		return (std::isfinite(x) && x > 0.0) ? x : kWeakMinerDefaultMaxDiff;
+	}();
+	return v;
+}
+
+static std::mutex g_mining_log_mu;
+
+void mining_log_line(const std::string& line)
+{
+	const char* path = std::getenv("P2POOL_MINING_LOG");
+	if (!path || !*path)
+		return;
+	std::lock_guard<std::mutex> lk(g_mining_log_mu);
+	std::ofstream f(path, std::ios::app);
+	if (!f)
+		return;
+	const auto now = std::chrono::system_clock::now();
+	const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+	std::tm tm{};
+#ifdef _WIN32
+	gmtime_s(&tm, &tt);
+#else
+	gmtime_r(&tt, &tm);
+#endif
+	char tbuf[32];
+	std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+	f << tbuf << ' ' << line << '\n';
+}
+
 } // namespace
 
-class StratumAsioServer::Session {
+class StratumAsioServer::Session : public std::enable_shared_from_this<StratumAsioServer::Session> {
 public:
 	enum class State { INIT, SUBSCRIBE, AUTHORIZED, ACTIVE };
+
+	struct FdStat {
+		double ema_interval_sec = 0;
+		std::deque<double> recent_share_times_sec;
+		std::chrono::steady_clock::time_point last_share_time{};
+		bool has_last_share = false;
+		double last_difficulty = 1.0;
+		double submit_any_ema_interval_sec = 0;
+		std::chrono::steady_clock::time_point last_submit_any_time{};
+		bool has_last_submit_any = false;
+		uint64_t accepted_submit_count = 0;
+		uint64_t rejected_submit_count = 0;
+	};
 
 	Session(StratumAsioServer* server, asio::ip::tcp::socket socket)
 		: server_(server)
 		, socket_(std::move(socket))
 	{
 	}
+
+	StratumAsioServer& server() { return *server_; }
 
 	void start()
 	{
@@ -119,13 +181,33 @@ public:
 		socket_.close(ec);
 	}
 
-	/** Call only from io_context_ thread. */
 	void enqueue_write(std::string line)
 	{
 		const bool idle = !write_in_progress_;
 		write_queue_.push_back(std::move(line));
 		if (idle)
 			do_write();
+	}
+
+	void record_submit_attempt_ui()
+	{
+		auto& st = stat_;
+		const auto now = std::chrono::steady_clock::now();
+		if (st.has_last_submit_any) {
+			double dt = std::chrono::duration<double>(now - st.last_submit_any_time).count();
+			const double floor_sec = server_->ema_interval_floor_sec();
+			if (dt < floor_sec)
+				dt = floor_sec;
+			if (dt > 0.0 && dt < 7200.0) {
+				if (st.submit_any_ema_interval_sec <= 0.0)
+					st.submit_any_ema_interval_sec = dt;
+				else
+					st.submit_any_ema_interval_sec = 0.35 * dt + 0.65 * st.submit_any_ema_interval_sec;
+			}
+		} else {
+			st.has_last_submit_any = true;
+		}
+		st.last_submit_any_time = now;
 	}
 
 private:
@@ -197,14 +279,16 @@ private:
 			send_json(response);
 			return;
 		}
-		const json& params = j["params"];
+		const json params = j["params"];
 
 		if (method == "mining.subscribe")
 			handle_subscribe(std::move(response), params);
 		else if (method == "mining.authorize")
 			handle_authorize(std::move(response), params);
-		else
-			handle_submit(std::move(response), params);
+		else {
+			json req = std::move(j);
+			handle_submit(std::move(req), params);
+		}
 	}
 
 	void handle_subscribe(json response, const json& params)
@@ -250,8 +334,11 @@ private:
 		const std::string& pass = params[1].get<std::string>();
 		difficulty_ = server_->clamp_share_difficulty(server_->share_difficulty_);
 		double fixed_hint = 0.0;
-		if (parse_fixed_diff_hint(worker_name_, fixed_hint) || parse_fixed_diff_hint(pass, fixed_hint))
+		fixed_diff_session_ = false;
+		if (parse_fixed_diff_hint(worker_name_, fixed_hint) || parse_fixed_diff_hint(pass, fixed_hint)) {
 			difficulty_ = server_->clamp_share_difficulty(fixed_hint);
+			fixed_diff_session_ = true;
+		}
 
 		state_ = State::AUTHORIZED;
 		response["result"] = true;
@@ -259,17 +346,25 @@ private:
 		server_->set_difficulty(*this, difficulty_);
 	}
 
-	void handle_submit(json response, const json& params)
+	void handle_submit(json request, const json& params)
 	{
+		const json rpc_id = request.contains("id") ? request["id"] : json(nullptr);
+
 		if (state_ != State::AUTHORIZED) {
-			response["error"] = "invalid params";
-			send_json(response);
+			json r;
+			r["jsonrpc"] = "2.0";
+			r["id"] = rpc_id;
+			r["error"] = "invalid params";
+			send_json(r);
 			return;
 		}
 		if (params.size() < 5 || !params[0].is_string() || !params[1].is_string() || !params[2].is_string()
 			|| !params[3].is_string() || !params[4].is_string()) {
-			response["error"] = "invalid params";
-			send_json(response);
+			json r;
+			r["jsonrpc"] = "2.0";
+			r["id"] = rpc_id;
+			r["error"] = "invalid params";
+			send_json(r);
 			return;
 		}
 
@@ -285,20 +380,97 @@ private:
 
 		if (!is_hex_string(last_submit_extranonce2_) || !is_hex_string(last_submit_ntime_)
 			|| !is_hex_string(last_submit_nonce_)) {
-			response["error"] = "invalid params";
-			send_json(response);
+			json r;
+			r["jsonrpc"] = "2.0";
+			r["id"] = rpc_id;
+			r["error"] = "invalid params";
+			send_json(r);
 			return;
 		}
 
-		// Stage 4: validate via SubmitHandler on worker_pool_; response must follow real result.
-		Session* self = this;
-		asio::post(server_->worker_pool_, [self]() {
-			(void)self;
-			// placeholder — heavy work will run here
-		});
+		StratumJob job_copy;
+		{
+			std::lock_guard<std::mutex> lk(server_->job_mutex_);
+			const auto it = server_->job_map_.find(last_submit_job_id_);
+			if (it == server_->job_map_.end()) {
+				json r;
+				r["jsonrpc"] = "2.0";
+				r["id"] = rpc_id;
+				r["result"] = false;
+				r["error"] = json::object({{"message", "Invalid share"}});
+				send_json(r);
+				server_->stratum_rejected_shares_total_.fetch_add(1, std::memory_order_relaxed);
+				++stat_.rejected_submit_count;
+				return;
+			}
+			job_copy = it->second;
+		}
 
-		response["result"] = true;
-		send_json(response);
+		const std::string dedup_key = last_submit_worker_ + "|" + last_submit_job_id_ + "|" + last_submit_extranonce2_
+			+ "|" + last_submit_ntime_ + "|" + last_submit_nonce_;
+		{
+			std::lock_guard<std::mutex> lk(server_->submit_dedup_mutex_);
+			if (!server_->recent_submit_keys_.insert(dedup_key).second) {
+				json r;
+				r["jsonrpc"] = "2.0";
+				r["id"] = rpc_id;
+				r["result"] = false;
+				r["error"] = json::object({{"message", "Invalid share"}});
+				send_json(r);
+				server_->stratum_rejected_shares_total_.fetch_add(1, std::memory_order_relaxed);
+				++stat_.rejected_submit_count;
+				return;
+			}
+			if (server_->recent_submit_keys_.size() > 200000)
+				server_->recent_submit_keys_.clear();
+		}
+
+		record_submit_attempt_ui();
+
+		const std::string extranonce1_bin = extranonce1_bin_;
+		const double session_diff = difficulty_;
+		const std::string worker = last_submit_worker_;
+		const std::string job_id = last_submit_job_id_;
+		const std::string en2 = last_submit_extranonce2_;
+		const std::string ntime = last_submit_ntime_;
+		const std::string nonce = last_submit_nonce_;
+		auto weak_self = weak_from_this();
+		SubmitHandler sh = server_->submit_handler_;
+		StratumAsioServer* srv = server_;
+
+		asio::post(srv->worker_pool_, [=]() mutable {
+			StratumSubmitWorkerContext ctx;
+			ctx.job = std::move(job_copy);
+			ctx.worker = worker;
+			ctx.job_id = job_id;
+			ctx.extranonce1_bin = extranonce1_bin;
+			ctx.extranonce2_hex = en2;
+			ctx.ntime_hex = ntime;
+			ctx.nonce_hex = nonce;
+			ctx.session_share_difficulty = session_diff;
+			ctx.extranonce2_bytes = 4;
+			ctx.recent_submit_keys = nullptr;
+			ctx.recent_submit_keys_mutex = nullptr;
+			ctx.stratum_rejected_total = &srv->stratum_rejected_shares_total_;
+			ctx.after_dedup_hook = nullptr;
+			ctx.on_reject_hook = nullptr;
+			const bool ok = stratum_submit_worker_run(sh, std::move(ctx));
+			asio::post(srv->io_context_, [=]() {
+				if (auto self = weak_self.lock()) {
+					json r;
+					r["jsonrpc"] = "2.0";
+					r["id"] = rpc_id;
+					r["result"] = ok;
+					if (!ok)
+						r["error"] = json::object({{"message", "Invalid share"}});
+					self->send_json(r);
+					if (!ok)
+						++self->stat_.rejected_submit_count;
+					if (ok)
+						srv->on_share_accepted(*self);
+				}
+			});
+		});
 	}
 
 	void do_write()
@@ -330,12 +502,15 @@ private:
 	State state_{State::INIT};
 	std::string worker_name_;
 	double difficulty_{1.0};
+	bool fixed_diff_session_{false};
 	std::string session_id_;
 	std::string extranonce1_bin_;
 	static constexpr int extranonce2_bytes_ = 4;
 	std::string read_buf_;
 	std::deque<std::string> write_queue_;
 	bool write_in_progress_{false};
+
+	FdStat stat_;
 
 	friend class StratumAsioServer;
 
@@ -355,11 +530,50 @@ StratumAsioServer::StratumAsioServer(uint16_t port, SubmitHandler submit_handler
 	, port_(port)
 	, share_difficulty_((share_difficulty > 0.0 && share_difficulty <= 1e12) ? share_difficulty : 1.0)
 {
+	if (const char* ve = std::getenv("P2POOL_VARDIFF")) {
+		if (ve && ve[0] == '0' && (ve[1] == '\0' || ve[1] == ' '))
+			vardiff_enabled_ = false;
+	}
+	if (const char* t = std::getenv("P2POOL_VARDIFF_TARGET"))
+		vardiff_target_interval_sec_ = std::max(3.0, std::atof(t));
+	if (const char* t = std::getenv("P2POOL_VARDIFF_MIN"))
+		vardiff_min_diff_ = std::atof(t);
+	else
+		vardiff_min_diff_ = std::max(share_difficulty_ * 0.01, 1e-6);
+	if (const char* t = std::getenv("P2POOL_VARDIFF_MAX"))
+		vardiff_max_diff_ = std::max(std::max(share_difficulty_, vardiff_min_diff_), std::atof(t));
+	if (const char* t = std::getenv("P2POOL_VARDIFF_MAX_FOR_MRR")) {
+		const double v = std::atof(t);
+		if (std::isfinite(v) && v > 0.0)
+			vardiff_max_for_mrr_ = v;
+	}
+	if (const char* t = std::getenv("P2POOL_VARDIFF_FORCE_START_DIFF"))
+		vardiff_force_start_diff_ = std::max(0.0, std::atof(t));
+	if (vardiff_force_start_diff_ > 0.0 && vardiff_force_start_diff_ > vardiff_max_diff_)
+		vardiff_max_diff_ = vardiff_force_start_diff_;
+	vardiff_max_diff_ = std::min(vardiff_max_diff_, vardiff_max_for_mrr_);
+	share_difficulty_ = clamp_difficulty_compat(share_difficulty_);
 }
 
 StratumAsioServer::~StratumAsioServer()
 {
 	stop();
+}
+
+void StratumAsioServer::setJob(const StratumJob& job)
+{
+	std::lock_guard<std::mutex> lock(job_mutex_);
+	current_job_ = job;
+	job_map_[job.job_id] = job;
+}
+
+double StratumAsioServer::ema_interval_floor_sec() const
+{
+	double env = 0.0;
+	if (const char* e = std::getenv("P2POOL_EMA_MIN_INTERVAL_SEC"))
+		env = std::atof(e);
+	const double from_vardiff = std::max(0.08 * vardiff_target_interval_sec_, 0.25);
+	return std::max(from_vardiff, env);
 }
 
 double StratumAsioServer::clamp_share_difficulty(double difficulty) const
@@ -384,6 +598,147 @@ double StratumAsioServer::clamp_share_difficulty(double difficulty) const
 	if (d > vmax)
 		d = vmax;
 	return d;
+}
+
+double StratumAsioServer::clamp_difficulty_compat(double difficulty) const
+{
+	if (!std::isfinite(difficulty) || difficulty <= 0.0)
+		return 1.0;
+	double d = difficulty;
+	if (d > vardiff_max_for_mrr_)
+		d = vardiff_max_for_mrr_;
+	if (d > vardiff_max_diff_)
+		d = vardiff_max_diff_;
+	if (d < vardiff_min_diff_ && vardiff_min_diff_ > 0.0)
+		d = vardiff_min_diff_;
+	return d;
+}
+
+void StratumAsioServer::on_share_accepted(Session& session)
+{
+	stratum_accepted_shares_total_.fetch_add(1, std::memory_order_relaxed);
+	double new_d = -1.0;
+	static const double min_dt_sec = []() {
+		const char* e = std::getenv("P2POOL_MIN_ACCEPTED_SHARE_INTERVAL_MS");
+		if (!e || !*e)
+			return 0.0;
+		const double ms = std::atof(e);
+		if (!(ms > 0.0))
+			return 0.0;
+		return ms / 1000.0;
+	}();
+
+	auto& st = session.stat_;
+	const auto now = std::chrono::steady_clock::now();
+	st.accepted_submit_count += 1;
+	st.last_difficulty = session.difficulty_;
+	double dt = -1.0;
+	bool ignored_long_interval = false;
+	if (st.has_last_share) {
+		dt = std::chrono::duration<double>(now - st.last_share_time).count();
+		if (min_dt_sec > 0.0 && dt < min_dt_sec)
+			dt = min_dt_sec;
+		const double floor_sec = ema_interval_floor_sec();
+		if (dt < floor_sec)
+			dt = floor_sec;
+		if (dt > 0.0 && dt <= kIgnoreIntervalOverSec) {
+			st.recent_share_times_sec.push_back(dt);
+			while (st.recent_share_times_sec.size() > kRecentShareWindow)
+				st.recent_share_times_sec.pop_front();
+			double sum = 0.0;
+			for (double v : st.recent_share_times_sec)
+				sum += v;
+			st.ema_interval_sec = sum / static_cast<double>(st.recent_share_times_sec.size());
+		} else if (dt > kIgnoreIntervalOverSec) {
+			ignored_long_interval = true;
+		}
+	} else {
+		st.has_last_share = true;
+	}
+	st.last_share_time = now;
+	const double current_diff = session.difficulty_;
+
+	{
+		std::ostringstream o;
+		o << "accept worker=" << session.worker_name_ << " diff=" << session.difficulty_ << " stratum-asio";
+		mining_log_line(o.str());
+	}
+
+	if (session.fixed_diff_session_)
+		return;
+
+	if (vardiff_enabled_) {
+		double& d = session.difficulty_;
+		double ema = st.ema_interval_sec;
+		const double target = vardiff_target_interval_sec_;
+		if (ema > 0.0) {
+			const double old_d = d;
+			const double ratio = (target > 0.0) ? (ema / target) : 1.0;
+			const uint64_t a = st.accepted_submit_count;
+			const uint64_t r = st.rejected_submit_count;
+			const double rej_frac = (a + r > 0) ? (static_cast<double>(r) / static_cast<double>(a + r)) : 0.0;
+			const double up_threshold = 0.65 - std::min(0.20, rej_frac * 0.30);
+			const double down_threshold = 1.70 + std::min(0.80, rej_frac * 1.10);
+			const double max_step = (rej_frac > 0.25) ? 0.12 : 0.18;
+			const double adaptive_max_diff = std::min(vardiff_max_diff_, weak_miner_max_diff_guard());
+			const double min_allowed = std::max(vardiff_min_diff_ > 0.0 ? vardiff_min_diff_ : 1.0, 1.0);
+			std::string reason = "stable";
+			if (ratio < up_threshold) {
+				const double sev = std::min(1.0, (up_threshold - ratio) / std::max(0.05, up_threshold));
+				const double step = std::min(max_step, 0.06 + sev * 0.20);
+				d = std::min(d * (1.0 + step), adaptive_max_diff);
+				reason = "shares_too_fast";
+			} else if (ratio > down_threshold) {
+				const double sev = std::min(1.0, (ratio - down_threshold) / std::max(0.10, down_threshold));
+				const double step = std::min(max_step, 0.06 + sev * 0.20);
+				d = std::max(d * (1.0 - step), min_allowed);
+				reason = "shares_too_slow";
+			} else if (ignored_long_interval) {
+				reason = "interval_gt_60s_ignored";
+			}
+
+			const double max_up = old_d * kMaxDiffChangeRatio;
+			const double max_down = old_d / kMaxDiffChangeRatio;
+			if (d > max_up) {
+				d = max_up;
+				reason += "|step_capped_up";
+			}
+			if (d < max_down) {
+				d = max_down;
+				reason += "|step_capped_down";
+			}
+			if (d > adaptive_max_diff) {
+				d = adaptive_max_diff;
+				reason += "|weak_max_guard";
+			}
+			if (d < min_allowed) {
+				d = min_allowed;
+				reason += "|min_guard";
+			}
+
+			if (std::abs(old_d - d) > 1e-9 * std::max(1.0, old_d)) {
+				d = clamp_difficulty_compat(d);
+				std::cout << "[VARDIAG] [asio] Recalculating difficulty: old=" << old_d << ", new=" << d << ", reason=" << reason
+				          << ", ema_interval=" << ema << "s, target_interval=" << target << "s, ratio=" << ratio
+				          << ", rej_frac=" << rej_frac << std::endl;
+				new_d = d;
+			} else {
+				std::cout << "[VARDIAG] [asio] Share accepted: time_since_last=" << dt << "s, current_diff=" << current_diff
+				          << ", new_diff=" << d << ", reason=no_change"
+				          << ", avg_time=" << ema << ", samples=" << st.recent_share_times_sec.size() << std::endl;
+			}
+		}
+	}
+	if (new_d > 0.0) {
+		std::cout << "[VARDIAG] [asio] Share accepted: time_since_last=" << dt << "s, current_diff=" << current_diff
+		          << ", new_diff=" << new_d << ", reason=diff_updated"
+		          << ", avg_time=" << st.ema_interval_sec << ", samples=" << st.recent_share_times_sec.size() << std::endl;
+		set_difficulty(session, new_d);
+	} else if (ignored_long_interval) {
+		std::cout << "[VARDIAG] [asio] Share accepted: time_since_last=" << dt << "s, current_diff=" << current_diff
+		          << ", new_diff=" << current_diff << ", reason=interval_gt_60s_ignored"
+		          << ", avg_time=" << st.ema_interval_sec << ", samples=" << st.recent_share_times_sec.size() << std::endl;
+	}
 }
 
 void StratumAsioServer::set_difficulty(StratumAsioServer::Session& session, double difficulty)
@@ -418,8 +773,7 @@ void StratumAsioServer::do_accept()
 				std::cerr << "[stratum-asio] accept: " << ec.message() << '\n';
 			return;
 		}
-		std::unique_ptr<Session> session =
-			std::make_unique<Session>(this, std::move(*incoming));
+		auto session = std::make_shared<Session>(this, std::move(*incoming));
 		Session* raw = session.get();
 		{
 			std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -441,12 +795,10 @@ void StratumAsioServer::detach_session_on_ioc(Session* raw)
 {
 	std::lock_guard<std::mutex> lock(sessions_mutex_);
 	const auto it = std::find_if(sessions_.begin(), sessions_.end(),
-		[raw](const std::unique_ptr<Session>& p) { return p.get() == raw; });
+		[raw](const std::shared_ptr<Session>& p) { return p.get() == raw; });
 	if (it == sessions_.end())
 		return;
-	std::unique_ptr<Session> hold = std::move(*it);
 	sessions_.erase(it);
-	(void)hold;
 }
 
 void StratumAsioServer::stop()
