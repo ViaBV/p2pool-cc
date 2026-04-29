@@ -25,6 +25,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
  * All nodes on the same p2pool sharechain must use the same value and operator address logic.
  */
 int operator_fee_percent_for_stats();
+int developer_fee_percent_for_stats();
 
 /**
  * Build share wire (as_share) from submit + cached P2PoolJobContext.

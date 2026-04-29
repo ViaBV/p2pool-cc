@@ -111,6 +111,7 @@ SMOKE_MINING_SECS=15 /root/p2pool/p2pool-cc/scripts/mining_smoke_all.sh
 - **Vardiff:** по умолчанию **включён** — после принятых шар `mining.set_difficulty` подстраивается по EMA интервала между шарами (цель ~15 с). Отключить: `Environment=P2POOL_VARDIFF=0` в unit. Параметры: `P2POOL_VARDIFF_TARGET`, `P2POOL_VARDIFF_MIN`, `P2POOL_VARDIFF_MAX`.
 - Те же параметры можно задавать прямо в `config/*.conf`: `vardiff_target`, `vardiff_min`, `vardiff_max` (их применяет `run-pool.sh` через env).
 - **`/stats`:** `stratum_share_difficulty` (старт из конфига), `vardiff_enabled`, `vardiff_target_sec`, `pool_hashrate_hs_est`, `coinbase_value_sats`, массив **`miner_rows`** (хешрейт, diff, ETT, доля выплаты по узлу), `stratum_extranonce2_bytes`=4, `stratum_extranonce_total_bytes`=8.
+- **Опциональная dev-комиссия:** `P2POOL_DEV_FEE_PCT` (по умолчанию 0) и `P2POOL_DEV_FEE_ADDRESS` (если не задан — fallback на `P2POOL_OPERATOR_ADDRESS`, затем `address` из config).
 - **Extranonce (ASIC):** в ответе `mining.subscribe` — **`extranonce1`** (4 байта, hex) + **`extranonce2_size`=4**; в coinbase **8 байт** (4+4).
 - **ASIC/Bitmain coinbase safety:** `P2POOL_MAX_COINBASE_OUTPUTS=N` ограничивает число выходов coinbase. Если выплат больше `N`, пул оставляет только топ `N` по сумме, а остаток добавляет в donation output. В логе: `[WARN] Coinbase outputs truncated ...`.
 - **MRR/NiceHash compatibility caps:** `P2POOL_VARDIFF_MAX_FOR_MRR=4000000` (по умолчанию 4,000,000) принудительно ограничивает session difficulty, чтобы не уйти в несовместимые форматы сложности.

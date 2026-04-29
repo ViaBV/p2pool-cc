@@ -545,17 +545,34 @@ static int operator_fee_pct_from_env() {
     return static_cast<int>(v);
 }
 
+static int developer_fee_pct_from_env() {
+    const char* e = std::getenv("P2POOL_DEV_FEE_PCT");
+    if (!e || !*e) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    if (v <= 0) return 0;
+    if (v > 50) return 50;
+    return static_cast<int>(v);
+}
+
 static std::string operator_fee_address_string(const WorkConfig& wc) {
     if (const char* e = std::getenv("P2POOL_OPERATOR_ADDRESS"))
         if (e[0] != '\0') return std::string(e);
     return wc.payout_address;
 }
 
+static std::string developer_fee_address_string(const WorkConfig& wc) {
+    if (const char* e = std::getenv("P2POOL_DEV_FEE_ADDRESS"))
+        if (e[0] != '\0') return std::string(e);
+    if (const char* e = std::getenv("P2POOL_OPERATOR_ADDRESS"))
+        if (e[0] != '\0') return std::string(e);
+    return wc.payout_address;
+}
+
 /** Extra P2PKH output: pct% of current non-donation gentx outputs, taken proportionally (integer floors). */
-static void apply_operator_fee_to_gentx_amounts(const NetConfig* net, const WorkConfig& wc, int64_t coinbase_value,
-                                                std::map<std::vector<uint8_t>, int64_t>& amounts,
-                                                const std::vector<uint8_t>& don_script) {
-    const int pct = operator_fee_pct_from_env();
+static void apply_named_fee_to_gentx_amounts(const char* fee_name, int pct, const std::string& fee_addr,
+                                             const NetConfig* net, int64_t coinbase_value,
+                                             std::map<std::vector<uint8_t>, int64_t>& amounts,
+                                             const std::vector<uint8_t>& don_script) {
     if (pct <= 0 || !net) return;
 
     int64_t gross_non_don = 0;
@@ -568,27 +585,27 @@ static void apply_operator_fee_to_gentx_amounts(const NetConfig* net, const Work
     if (op_fee <= 0) return;
     if (op_fee >= gross_non_don) {
         if (payout_diag_log_enabled())
-            std::cerr << "[PAYOUT] operator fee skipped: gross_non_don=" << gross_non_don << " op_fee=" << op_fee << '\n';
+            std::cerr << "[PAYOUT] " << fee_name << " skipped: gross_non_don=" << gross_non_don << " fee_sats=" << op_fee
+                      << '\n';
         return;
     }
 
-    const std::string op_addr = operator_fee_address_string(wc);
     std::vector<uint8_t> op_script;
     {
         WorkConfig tmp;
-        tmp.payout_address = op_addr;
+        tmp.payout_address = fee_addr;
         tmp.fallback_address.clear();
         tmp.payout_pubkey_hash_hex.clear();
         std::array<uint8_t, 20> h{};
         if (!payout_pubkey_hash160_from_work_config(net, tmp, h)) {
-            std::cerr << "[PAYOUT] P2POOL_OPERATOR_FEE_PCT=" << pct
-                      << "% but operator address invalid (set P2POOL_OPERATOR_ADDRESS or --address)\n";
+            std::cerr << "[PAYOUT] " << fee_name << " pct=" << pct
+                      << "% but fee address is invalid (set env address or --address)\n";
             return;
         }
         op_script = script_p2pkh20(h);
     }
     if (op_script == don_script) {
-        std::cerr << "[PAYOUT] operator fee skipped: operator script equals DONATION_SCRIPT\n";
+        std::cerr << "[PAYOUT] " << fee_name << " skipped: fee script equals DONATION_SCRIPT\n";
         return;
     }
 
@@ -619,9 +636,25 @@ static void apply_operator_fee_to_gentx_amounts(const NetConfig* net, const Work
     amounts[don_script] = coinbase_value - ssum_nd;
 
     if (payout_diag_log_enabled()) {
-        std::cerr << "[PAYOUT] operator fee applied: pct=" << pct << "% op_fee_sats=" << op_fee
+        std::cerr << "[PAYOUT] " << fee_name << " applied: pct=" << pct << "% fee_sats=" << op_fee
                   << " coinbase_sats=" << coinbase_value << " donation_out_sats=" << amounts[don_script] << '\n';
     }
+}
+
+static void apply_operator_fee_to_gentx_amounts(const NetConfig* net, const WorkConfig& wc, int64_t coinbase_value,
+                                                std::map<std::vector<uint8_t>, int64_t>& amounts,
+                                                const std::vector<uint8_t>& don_script) {
+    const int pct = operator_fee_pct_from_env();
+    const std::string op_addr = operator_fee_address_string(wc);
+    apply_named_fee_to_gentx_amounts("operator fee", pct, op_addr, net, coinbase_value, amounts, don_script);
+}
+
+static void apply_developer_fee_to_gentx_amounts(const NetConfig* net, const WorkConfig& wc, int64_t coinbase_value,
+                                                 std::map<std::vector<uint8_t>, int64_t>& amounts,
+                                                 const std::vector<uint8_t>& don_script) {
+    const int pct = developer_fee_pct_from_env();
+    const std::string dev_addr = developer_fee_address_string(wc);
+    apply_named_fee_to_gentx_amounts("developer fee", pct, dev_addr, net, coinbase_value, amounts, don_script);
 }
 
 std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net, const WorkConfig& wc,
@@ -815,6 +848,7 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     amounts[don_script] = amounts[don_script] + (tmpl->coinbase_value - ssum);
 
     apply_operator_fee_to_gentx_amounts(net, wc, tmpl->coinbase_value, amounts, don_script);
+    apply_developer_fee_to_gentx_amounts(net, wc, tmpl->coinbase_value, amounts, don_script);
 
     std::vector<std::vector<uint8_t>> dests;
     for (const auto& pr : amounts)
@@ -1885,5 +1919,6 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
 }
 
 int operator_fee_percent_for_stats() { return operator_fee_pct_from_env(); }
+int developer_fee_percent_for_stats() { return developer_fee_pct_from_env(); }
 
 } // namespace p2pool

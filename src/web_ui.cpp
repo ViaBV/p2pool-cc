@@ -1176,14 +1176,19 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
         o << " <span style=\"color:var(--muted)\">(" << s.p2p_peer_sockets_in << " tcp)</span>";
     o << " <span style=\"color:var(--muted)\">/ Expected time to block (pool): </span>" << formatExpectedTimeToBlockPoolHtml(s)
       << "</td></tr>"
-      << "<tr><td>Node fee / donation</td><td>" << static_cast<int>(s.node_fee_pct) << "% / " << static_cast<int>(s.node_donation_pct) << "%</td></tr>"
+      << "<tr><td>Node fee / dev fee / donation</td><td>"
+      << static_cast<int>(s.node_fee_pct) << "% / "
+      << static_cast<int>(s.node_dev_fee_pct) << "% / "
+      << static_cast<int>(s.node_donation_pct) << "%</td></tr>"
       << "<tr><td>Node uptime</td><td>" << formatUptime(s.uptime_sec) << "</td></tr>"
       << "<tr><td>Node p2pool version / protocol</td><td>p2pool-cc 0.1.0 / " << s.protocol_version << "</td></tr>"
       << "<tr><td>Client ping</td><td><span id=\"clientPing\">measuring…</span> "
       << "<button id=\"clientPingBtn\" style=\"margin-left:0.5rem;background:var(--card);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:0.15rem 0.45rem;cursor:pointer\">Measure now</button></td></tr>"
       << "</tbody></table>"
       << "<p id=\"clientPingHistory\" style=\"font-size:0.78rem;color:var(--muted);margin:0.4rem 0 0 0\">Ping history: —</p>"
-      << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.75rem;margin-bottom:0\">Pool commission " << static_cast<int>(s.node_fee_pct) << "%.</p>"
+      << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.75rem;margin-bottom:0\">Pool commission "
+      << (static_cast<int>(s.node_fee_pct) + static_cast<int>(s.node_dev_fee_pct)) << "% (node + dev).</p>"
+      << "<p style=\"font-size:0.85rem;color:var(--muted);margin-top:0.35rem;margin-bottom:0\">Developer: ViaBV (viacheslav.b@mail.ru).</p>"
       << "</div>"
       << "<div class=\"miners-block\"><h2>Active miners on this node</h2>";
     std::string explorer_base = (s.network_name == "bitcoin")
@@ -1214,7 +1219,7 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
         << "</tr></thead><tbody>";
       const bool use_rows = !s.miner_rows.empty();
       if (use_rows) {
-        const double fee_f = static_cast<double>(s.node_fee_pct) / 100.0;
+        const double fee_f = static_cast<double>(s.node_fee_pct + s.node_dev_fee_pct) / 100.0;
         for (const auto& row : s.miner_rows) {
           char sd_buf[48];
           std::snprintf(sd_buf, sizeof(sd_buf), "%.8g", row.share_difficulty);
@@ -1408,6 +1413,7 @@ std::string WebUi::buildJson(const WebUiStats& s) {
       << ",\"uptime_formatted\":\"" << formatUptime(s.uptime_sec) << "\""
       << ",\"daemon_synced\":" << (s.daemon_synced ? "true" : "false")
       << ",\"node_fee_pct\":" << static_cast<int>(s.node_fee_pct)
+      << ",\"node_dev_fee_pct\":" << static_cast<int>(s.node_dev_fee_pct)
       << ",\"node_donation_pct\":" << static_cast<int>(s.node_donation_pct)
       << ",\"protocol_version\":" << s.protocol_version
       << ",\"p2pool_cc_version\":\"0.1.0\""

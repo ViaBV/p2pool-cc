@@ -696,6 +696,7 @@ int main(int argc, char* argv[]) {
         WebUiStats s;
         recent_data.get(s);
         s.node_fee_pct = static_cast<uint8_t>(std::min(50, operator_fee_percent_for_stats()));
+        s.node_dev_fee_pct = static_cast<uint8_t>(std::min(50, developer_fee_percent_for_stats()));
         s.network_name = net->name;
         s.pow_algo = (net->name == "digibyte") ? "sha256+scrypt"
                   : (net->pow_algo == PowAlgo::SHA256D) ? "sha256"
