@@ -17,12 +17,16 @@
 #include "p2pool/thread_pool.hpp"
 #if defined(P2POOL_HAVE_STANDALONE_ASIO) && !defined(_WIN32)
 #  include "p2pool/stratum_asio.hpp"
+#  define P2POOL_MAIN_HAS_ASIO 1
+#else
+#  define P2POOL_MAIN_HAS_ASIO 0
 #endif
 #ifndef _WIN32
 #  include <netinet/tcp.h>
 #  include <sys/select.h>
 #endif
 #include <iostream>
+#include <optional>
 #include <exception>
 #include <thread>
 #include <chrono>
@@ -37,6 +41,8 @@
 #include <fstream>
 #include <cmath>
 #include <memory>
+#include <utility>
+#include <vector>
 
 using namespace p2pool;
 
@@ -48,16 +54,19 @@ static void printUsage(const char* prog) {
     std::cerr << "  --rpc-host HOST         RPC host (default: 127.0.0.1)\n";
     std::cerr << "  --rpc-user USER         RPC user (from bitcoind/litecoind)\n";
     std::cerr << "  --rpc-password PASS     RPC password\n";
-    std::cerr << "  --stratum-asio-test     Linux+Asio: listen on 19399 only (no pool RPC; for nc smoke test)\n";
+    std::cerr << "  --stratum-asio-test     Linux+Asio: minimal StratumAsioServer (no pool RPC; load/smoke tests)\n";
+    std::cerr << "  --stratum-asio-test-port PORT  With --stratum-asio-test: TCP port (default 19399)\n";
     std::cerr << "  --stratum-port PORT     Stratum TCP port (mining.*)\n";
     std::cerr << "  --web-port PORT         Web UI HTTP port; if different from --stratum-port, Stratum and HTTP use separate listeners\n";
     std::cerr << "  --p2p-port PORT         P2P port\n";
+    std::cerr << "  --add-peer HOST:PORT    Extra P2P bootstrap peer (repeatable; tried before built-in seeds)\n";
     std::cerr << "  --stratum-difficulty N  Stratum share difficulty (mining.set_difficulty), default 1\n";
     std::cerr << "  --stratum-min-diff N    Minimum vardiff for a session (overrides P2POOL_VARDIFF_MIN)\n";
     std::cerr << "  --vardiff-min N         Alias of --stratum-min-diff\n";
     std::cerr << "  --vardiff-max N         Maximum vardiff for a session (overrides P2POOL_VARDIFF_MAX)\n";
     std::cerr << "  --vardiff-force-start-diff N  Force minimum session start difficulty (overrides P2POOL_VARDIFF_FORCE_START_DIFF)\n";
     std::cerr << "  Env: P2POOL_STRATUM_MSG=1  Verbose Stratum (connect, authorize, submit, difficulty, P2Pool wire)\n";
+    std::cerr << "  Env: P2POOL_STRATUM_ASIO=1  Linux+Asio build: async Stratum (requires --web-port != --stratum-port)\n";
     std::cerr << "  Env: P2POOL_BLOCK_LOG=1  Log [BLOCK] Block found in P2P share! / Stratum (hash, height, block_target)\n";
     std::cerr << "  Env: P2POOL_PAYOUT_LOG=1  Log [PAYOUT] PPLNS window: depth=…, max_shares=…, participants=…\n";
     std::cerr << "  Env: P2POOL_UI_PAYOUT_MAX_SHARES=N  Main web /stats payout preview walks at most N shares (64–8640, default 384; avoids UI stalls under P2P)\n";
@@ -146,6 +155,139 @@ static size_t readShareSnapshot(const std::string& path, ShareTracker& tracker) 
     return loaded;
 }
 
+#if P2POOL_MAIN_HAS_ASIO
+static bool stratum_asio_env_enabled()
+{
+	const char* e = std::getenv("P2POOL_STRATUM_ASIO");
+	return e && e[0] == '1' && (e[1] == '\0' || e[1] == ' ');
+}
+#endif
+
+/** Bridges legacy StratumServer and StratumAsioServer for Web UI and job updates. */
+struct StratumEndpoint {
+	StratumServer* legacy = nullptr;
+#if P2POOL_MAIN_HAS_ASIO
+	StratumAsioServer* asio = nullptr;
+#endif
+	void setJob(const StratumJob& job)
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio) {
+			asio->setJob(job);
+			return;
+		}
+#endif
+		legacy->setJob(job);
+	}
+	uint32_t connectionCount() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->connectionCount();
+#endif
+		return legacy->connectionCount();
+	}
+	uint32_t authorizedSessionCount() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->authorizedSessionCount();
+#endif
+		return legacy->authorizedSessionCount();
+	}
+	std::vector<std::string> getWorkers() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getWorkers();
+#endif
+		return legacy->getWorkers();
+	}
+	bool vardiffEnabled() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->vardiffEnabled();
+#endif
+		return legacy->vardiffEnabled();
+	}
+	double vardiffTargetIntervalSec() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->vardiffTargetIntervalSec();
+#endif
+		return legacy->vardiffTargetIntervalSec();
+	}
+	unsigned extranonce2SubscribeBytes() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->extranonce2SubscribeBytes();
+#endif
+		return legacy->extranonce2SubscribeBytes();
+	}
+	double getPoolHashrateEstimateHs() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getPoolHashrateEstimateHs();
+#endif
+		return legacy->getPoolHashrateEstimateHs();
+	}
+	int64_t getLastCoinbaseValueSats() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getLastCoinbaseValueSats();
+#endif
+		return legacy->getLastCoinbaseValueSats();
+	}
+	uint32_t getLastTemplateBitsCompact() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getLastTemplateBitsCompact();
+#endif
+		return legacy->getLastTemplateBitsCompact();
+	}
+	std::vector<StratumWorkerUiRow> getWorkerUiRows() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getWorkerUiRows();
+#endif
+		return legacy->getWorkerUiRows();
+	}
+	uint64_t getStratumAcceptedSharesTotal() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getStratumAcceptedSharesTotal();
+#endif
+		return legacy->getStratumAcceptedSharesTotal();
+	}
+	uint64_t getStratumRejectedSharesTotal() const
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio)
+			return asio->getStratumRejectedSharesTotal();
+#endif
+		return legacy->getStratumRejectedSharesTotal();
+	}
+	void handleStratumTcpClient(int client_fd)
+	{
+#if P2POOL_MAIN_HAS_ASIO
+		if (asio) {
+			(void)asio;
+			p2pool_close_socket(client_fd);
+			return;
+		}
+#endif
+		legacy->handleOneConnection(client_fd);
+	}
+};
+
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -164,13 +306,19 @@ int main(int argc, char* argv[]) {
     }
     if (stratum_asio_test) {
 #if defined(P2POOL_HAVE_STANDALONE_ASIO) && !defined(_WIN32)
+        uint16_t asio_test_port = 19399;
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::strcmp(argv[i], "--stratum-asio-test-port") == 0)
+                asio_test_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        }
         SubmitHandler noop = [](const BlockHeader&, const std::string&, const StratumJob&,
                                  const std::string&, const std::string&, const std::string&, double) {
             return false;
         };
-        StratumAsioServer srv(19399, noop);
+        StratumAsioServer srv(asio_test_port, noop);
         srv.start();
-        std::cerr << "Stratum Asio test: listening on TCP 19399 (Ctrl+C to exit). Try: nc 127.0.0.1 19399\n";
+        std::cerr << "Stratum Asio test: listening on TCP " << asio_test_port << " (Ctrl+C to exit). Try: nc 127.0.0.1 "
+                  << asio_test_port << '\n';
         for (;;)
             std::this_thread::sleep_for(std::chrono::hours(1));
 #else
@@ -192,6 +340,7 @@ int main(int argc, char* argv[]) {
     double stratum_min_diff = -1.0;
     double vardiff_max_diff = -1.0;
     double vardiff_force_start_diff = -1.0;
+    std::vector<std::pair<std::string, uint16_t>> add_peers_cli;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--net") == 0 && i + 1 < argc) {
@@ -227,6 +376,19 @@ int main(int argc, char* argv[]) {
             vardiff_max_diff = std::atof(argv[++i]);
         } else if (strcmp(argv[i], "--vardiff-force-start-diff") == 0 && i + 1 < argc) {
             vardiff_force_start_diff = std::atof(argv[++i]);
+        } else if (strcmp(argv[i], "--add-peer") == 0 && i + 1 < argc) {
+            const std::string spec(argv[++i]);
+            const auto colon = spec.rfind(':');
+            if (colon != std::string::npos && colon + 1 < spec.size()) {
+                const std::string host = spec.substr(0, colon);
+                const int p = std::atoi(spec.c_str() + colon + 1);
+                if (!host.empty() && p > 0 && p <= 65535)
+                    add_peers_cli.emplace_back(host, static_cast<uint16_t>(p));
+                else
+                    std::cerr << "[BOOTSTRAP] Ignoring invalid --add-peer: " << spec << '\n';
+            } else {
+                std::cerr << "[BOOTSTRAP] Ignoring invalid --add-peer (expected HOST:PORT): " << spec << '\n';
+            }
         }
     }
 
@@ -314,7 +476,11 @@ int main(int argc, char* argv[]) {
         }
     });
     p2p.setOnBlockFound([&recent_data](const std::string& hash_hex) { recent_data.addBlock(0, hash_hex); });
-    p2p.startOutbound(net->bootstrap_peers);
+    std::vector<std::pair<std::string, uint16_t>> outbound_peers;
+    outbound_peers.reserve(add_peers_cli.size() + net->bootstrap_peers.size());
+    outbound_peers.insert(outbound_peers.end(), add_peers_cli.begin(), add_peers_cli.end());
+    outbound_peers.insert(outbound_peers.end(), net->bootstrap_peers.begin(), net->bootstrap_peers.end());
+    p2p.startOutbound(outbound_peers);
     share_tracker.setOnBestShareChanged([&p2p]() { p2p.requestBackfillFromBest(); });
 
     if (operator_fee_percent_for_stats() > 0) {
@@ -338,8 +504,8 @@ int main(int argc, char* argv[]) {
               << " max_queued=" << (share_post_queue ? std::to_string(share_post_queue) : std::string("unlimited"))
               << " (tracker->add + P2P broadcast off hot submit path)\n";
 
-    StratumServer stratum(stratum_port, [&rpc, &work_builder, &recent_data, net, &share_tracker, &p2p,
-                                         &stratum_share_post_pool](const BlockHeader& header,
+    SubmitHandler submit_handler = [&rpc, &work_builder, &recent_data, net, &share_tracker, &p2p,
+                                    &stratum_share_post_pool](const BlockHeader& header,
                                                                                                        const std::string& worker,
                                                                                                        const StratumJob& job,
                                                                                                        const std::string& extranonce1_bin,
@@ -450,7 +616,43 @@ int main(int argc, char* argv[]) {
             std::cout << "[DIAG] STRATUM path: share wire build failed; broadcast skipped" << std::endl;
         }
         return true;  // шара принята; submitBlock только для полного блока
-    }, stratum_share_difficulty);
+    };
+
+#if P2POOL_MAIN_HAS_ASIO
+    const bool stratum_use_asio = stratum_asio_env_enabled();
+#else
+    const bool stratum_use_asio = false;
+#endif
+
+    std::optional<StratumServer> stratum_server_storage;
+#if P2POOL_MAIN_HAS_ASIO
+    std::unique_ptr<StratumAsioServer> stratum_asio_storage;
+#endif
+    StratumEndpoint stratum;
+
+    if (stratum_use_asio) {
+#if P2POOL_MAIN_HAS_ASIO
+        if (!split_http_stratum) {
+            std::cerr << "[STRATUM] P2POOL_STRATUM_ASIO=1 requires a different web port: use --web-port <port> where <port> != "
+                         "--stratum-port ("
+                      << stratum_port << "). The async Stratum listener binds the mining TCP port exclusively.\n";
+            return 1;
+        }
+        std::cerr << "[STRATUM] Using StratumAsioServer (async I/O)\n";
+        stratum_asio_storage =
+            std::make_unique<StratumAsioServer>(stratum_port, submit_handler, stratum_share_difficulty);
+        stratum_asio_storage->start();
+        stratum.asio = stratum_asio_storage.get();
+#else
+        std::cerr << "[STRATUM] P2POOL_STRATUM_ASIO=1 was set but this build has no standalone Asio; using legacy StratumServer.\n";
+        stratum_server_storage.emplace(stratum_port, submit_handler, stratum_share_difficulty);
+        stratum.legacy = &*stratum_server_storage;
+#endif
+    } else {
+        std::cerr << "[STRATUM] Using legacy StratumServer\n";
+        stratum_server_storage.emplace(stratum_port, submit_handler, stratum_share_difficulty);
+        stratum.legacy = &*stratum_server_storage;
+    }
 
     std::cout << "Stratum starting difficulty: " << stratum_share_difficulty
               << " (vardiff on; mining.set_difficulty per session)\n";
@@ -535,6 +737,22 @@ int main(int argc, char* argv[]) {
         s.miner_rows = stratum.getWorkerUiRows();
         // Те же данные, что и ShareTracker::getGlobalMinerStats (внутри — estimate_sharechain_miner_hashrates).
         s.sharechain_miner_rows = estimate_sharechain_miner_hashrates(share_tracker, share_tracker.best_share_hash(), net);
+        // Python-compatible fallback: if global sharechain rate is unavailable, derive it from 1h miner rows.
+        // This keeps /stats and UI populated when share windows are valid but the direct estimator returns empty.
+        if (!(s.sharechain_global_pool_hashrate_hs > 0.0) || !std::isfinite(s.sharechain_global_pool_hashrate_hs)) {
+            double sum_1h = 0.0;
+            for (const auto& r : s.sharechain_miner_rows) {
+                if (std::isfinite(r.hashrate_1h_hs) && r.hashrate_1h_hs > 0.0)
+                    sum_1h += r.hashrate_1h_hs;
+            }
+            if (sum_1h > 0.0) {
+                s.sharechain_global_pool_hashrate_hs = sum_1h;
+                if (!(s.sharechain_global_doa_hashrate_hs >= 0.0) || !std::isfinite(s.sharechain_global_doa_hashrate_hs))
+                    s.sharechain_global_doa_hashrate_hs = 0.0;
+                if (!(s.sharechain_global_doa_frac >= 0.0) || !std::isfinite(s.sharechain_global_doa_frac))
+                    s.sharechain_global_doa_frac = 0.0;
+            }
+        }
         s.stratum_accepted_shares_total = stratum.getStratumAcceptedSharesTotal();
         s.stratum_rejected_shares_total = stratum.getStratumRejectedSharesTotal();
         s.p2p_peers = p2p.peerCount();
@@ -799,7 +1017,7 @@ int main(int argc, char* argv[]) {
                 (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
                 if (!stratum_handler_pool.tryPost([&stratum, fd]() {
                         try {
-                            stratum.handleOneConnection(fd);
+                            stratum.handleStratumTcpClient(fd);
                         } catch (const std::exception& e) {
                             std::cerr << "Stratum handler error: " << e.what() << std::endl;
                         } catch (...) {
@@ -848,7 +1066,7 @@ int main(int argc, char* argv[]) {
             (void)setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
             if (!stratum_handler_pool.tryPost([&stratum, client]() {
                     try {
-                        stratum.handleOneConnection(client);
+                        stratum.handleStratumTcpClient(client);
                     } catch (const std::exception& e) {
                         std::cerr << "Stratum handler error: " << e.what() << std::endl;
                     } catch (...) {
@@ -909,13 +1127,18 @@ int main(int argc, char* argv[]) {
         p2pool_close_socket(fd);
     };
 
-    std::thread stratum_net_thread;
+    std::optional<std::thread> stratum_net_thread;
     std::thread web_net_thread;
     if (split_http_stratum) {
-        stratum_net_thread = std::thread(stratum_only_listener);
+#if P2POOL_MAIN_HAS_ASIO
+        if (!stratum_use_asio)
+#endif
+        {
+            stratum_net_thread.emplace(stratum_only_listener);
+        }
         web_net_thread = std::thread(web_only_listener);
     } else {
-        stratum_net_thread = std::thread(combined_listener);
+        stratum_net_thread.emplace(combined_listener);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
@@ -1033,6 +1256,7 @@ int main(int argc, char* argv[]) {
     // Держим процесс живым: ждём поток(и) приёма соединений
     if (split_http_stratum && web_net_thread.joinable())
         web_net_thread.join();
-    stratum_net_thread.join();
+    if (stratum_net_thread && stratum_net_thread->joinable())
+        stratum_net_thread->join();
     return 0;
 }

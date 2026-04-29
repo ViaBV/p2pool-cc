@@ -21,7 +21,7 @@
 </head>
 <body>
 
-<h1>P2Pool <span id="symbol">BTC</span></h1>
+<h1>P2Pool <span id="symbol">…</span></h1>
 <div class="topnav">
   <a href="graphs.html?Day">Graphs</a> (hashrate + RPC)
   &nbsp;·&nbsp;
@@ -59,14 +59,14 @@
 
 <h2>Payouts if a block were found NOW:</h2>
 <table>
-  <thead><tr><th>address</th><th>amount in <span id="payCoinHdr">BCH</span></th></tr></thead>
+  <thead><tr><th>address</th><th>amount in <span id="payCoinHdr">…</span></th></tr></thead>
   <tbody id="payBody"><tr><td colspan="2">—</td></tr></tbody>
 </table>
 
 <p class="note" style="margin-top:1.5rem"><a href="https://t.me/p2poolru" target="_blank" rel="noopener">t.me/p2poolru</a> · p2pool-cc</p>
 
 <script>
-/** Пул на своём порту: префикс ''. За nginx <code>/bch/static/classic/</code> → префикс <code>/bch</code>, чтобы /stats и /share_json попадали в тот же пул. */
+/** Пул на своём порту: префикс ''. За reverse proxy с путём <code>/bch/static/classic/</code> → префикс <code>/bch</code>, чтобы /stats и /share_json попадали в тот же пул. */
 function poolUrlPath(path) {
   const p = window.location.pathname || '';
   const i = p.indexOf('/static/classic');
@@ -225,7 +225,7 @@ async function refresh() {
       ? ('~' + Math.round(j.miner_rows[0].time_to_share_sec) + ' s (1st worker)')
       : (j.vardiff_target_sec ? ('~' + j.vardiff_target_sec + ' s target') : '—');
     document.getElementById('ettShare').textContent = ett;
-    var fee = (j.node_fee_pct != null ? j.node_fee_pct : 1) / 100;
+    var fee = (j.node_fee_pct != null ? j.node_fee_pct : 0) / 100;
     var cb = j.coinbase_value_sats || 0;
     var cp = j.current_payouts;
     var cpEntries = (cp && typeof cp === 'object') ? Object.keys(cp).map(function (k) { return [k, Number(cp[k])]; }).filter(function (x) { return x[0] && isFinite(x[1]) && x[1] > 0; }) : [];
@@ -369,10 +369,7 @@ async function refresh() {
         pb.appendChild(tr);
       });
     } else if (workers.length === 0) {
-      var emptyMsg = (net === 'bitcoincash' || net === 'dash' || net === 'dash_testnet')
-        ? 'Нет строк: таблица заполняется из <strong>current_payouts</strong> (математика sharechain как в Python). Сейчас пусто — нет синхронизированной цепочки шар (обычно <strong>0 P2P-пиров</strong>) или нет шаблона блока.'
-        : 'Нет данных для таблицы (нет майнеров и пустой sharechain).';
-      pb.innerHTML = '<tr><td colspan="2" style="color:#666;font-size:13px">' + emptyMsg + '</td></tr>';
+      pb.innerHTML = '<tr><td class="hash">—</td><td>—</td></tr>';
     } else {
       workers.forEach(function (w) {
         const tr = document.createElement('tr');

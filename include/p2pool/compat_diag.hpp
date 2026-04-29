@@ -16,10 +16,10 @@ std::string build_debug_payouts_json(const ShareTracker& tracker, const NetConfi
                                      int64_t subsidy_sats, uint8_t node_fee_pct, int pplns_window_shares);
 
 /** JSON for GET /debug/config (static network parameters). */
-std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uint16_t stratum_port);
+std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uint16_t stratum_port, uint16_t web_port);
 
 /** Startup lines: PREFIX, IDENTIFIER, protocol, BCH params vs Python reference. */
-void print_network_startup_banner(const NetConfig& net, uint16_t p2p_listen_port, uint16_t stratum_port);
+void print_network_startup_banner(const NetConfig& net, uint16_t p2p_listen_port, uint16_t stratum_port, uint16_t web_port);
 
 /** Same logic as P2P version addr_from hint (env, then first public IPv4). */
 std::string advertised_ipv4_hint_for_banner();

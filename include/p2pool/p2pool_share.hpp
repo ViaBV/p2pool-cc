@@ -21,6 +21,12 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
                                            ShareTracker& tracker, double* out_rpc_ms);
 
 /**
+ * On-chain operator fee for gentx (env P2POOL_OPERATOR_FEE_PCT). 0 if unset.
+ * All nodes on the same p2pool sharechain must use the same value and operator address logic.
+ */
+int operator_fee_percent_for_stats();
+
+/**
  * Build share wire (as_share) from submit + cached P2PoolJobContext.
  * extranonce1_bin (4) + hex-decoded extranonce2 (4) = 8 bytes at end of stripped gentx before locktime.
  */

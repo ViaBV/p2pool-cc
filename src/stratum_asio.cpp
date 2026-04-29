@@ -1,6 +1,7 @@
 #include "p2pool/stratum_asio.hpp"
 
 #include "p2pool/stratum_submit_shared.hpp"
+#include "p2pool/stratum_user.hpp"
 
 #include <asio/post.hpp>
 #include <asio/read_until.hpp>
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -20,6 +22,8 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 using json = nlohmann::json;
@@ -97,6 +101,19 @@ static constexpr double kMaxDiffChangeRatio = 2.0;
 static constexpr size_t kRecentShareWindow = 5;
 static constexpr double kIgnoreIntervalOverSec = 60.0;
 static constexpr double kWeakMinerDefaultMaxDiff = 5242.0;
+static constexpr double kHashPerShareUnitDefault = 4294967296.0;
+
+static double hash_per_share_unit()
+{
+	static double v = []() {
+		const char* e = std::getenv("P2POOL_HASHES_PER_SHARE_UNIT");
+		if (!e || !*e)
+			return kHashPerShareUnitDefault;
+		const double x = std::atof(e);
+		return (std::isfinite(x) && x > 0.0) ? x : kHashPerShareUnitDefault;
+	}();
+	return v;
+}
 
 double weak_miner_max_diff_guard()
 {
@@ -108,6 +125,43 @@ double weak_miner_max_diff_guard()
 		return (std::isfinite(x) && x > 0.0) ? x : kWeakMinerDefaultMaxDiff;
 	}();
 	return v;
+}
+
+/** Single mining.notify JSON-RPC line (no mining.set_difficulty prefix); matches StratumServer notify payload. */
+std::string mining_notify_wire_line(const StratumJob& job)
+{
+	if (job.job_id.empty())
+		return "";
+	const char* be_env = std::getenv("P2POOL_STRATUM_NOTIFY_HEX_BE");
+	const bool hex_be = be_env && be_env[0] == '1' && (be_env[1] == '\0' || be_env[1] == ' ');
+	auto put32hex = [hex_be](uint32_t v) {
+		char buf[16];
+		if (hex_be) {
+			std::snprintf(buf, sizeof(buf), "%02x%02x%02x%02x", (v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff,
+				v & 0xff);
+		} else {
+			std::snprintf(buf, sizeof(buf), "%02x%02x%02x%02x", v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff,
+				(v >> 24) & 0xff);
+		}
+		return std::string(buf);
+	};
+	json params = json::array({
+		job.job_id,
+		job.prev_hash_be,
+		job.coinb1,
+		job.coinb2,
+		job.merkle_branch,
+		put32hex(job.version),
+		put32hex(job.nbits),
+		put32hex(job.ntime),
+		true,
+	});
+	json notify;
+	notify["id"] = nullptr;
+	notify["jsonrpc"] = "2.0";
+	notify["method"] = "mining.notify";
+	notify["params"] = params;
+	return notify.dump() + "\n";
 }
 
 static std::mutex g_mining_log_mu;
@@ -173,6 +227,9 @@ public:
 	{
 		enqueue_write(j.dump() + "\n");
 	}
+
+	/** Queue a pre-serialized Stratum line (must end with \\n). */
+	void send_raw(const std::string& raw) { enqueue_write(raw); }
 
 	void close_socket()
 	{
@@ -344,13 +401,17 @@ private:
 		response["result"] = true;
 		send_json(response);
 		server_->set_difficulty(*this, difficulty_);
+		{
+			std::lock_guard<std::mutex> lk(server_->job_mutex_);
+			current_job_ = server_->current_job_;
+		}
 	}
 
 	void handle_submit(json request, const json& params)
 	{
 		const json rpc_id = request.contains("id") ? request["id"] : json(nullptr);
 
-		if (state_ != State::AUTHORIZED) {
+		if (state_ != State::ACTIVE) {
 			json r;
 			r["jsonrpc"] = "2.0";
 			r["id"] = rpc_id;
@@ -388,23 +449,18 @@ private:
 			return;
 		}
 
-		StratumJob job_copy;
-		{
-			std::lock_guard<std::mutex> lk(server_->job_mutex_);
-			const auto it = server_->job_map_.find(last_submit_job_id_);
-			if (it == server_->job_map_.end()) {
-				json r;
-				r["jsonrpc"] = "2.0";
-				r["id"] = rpc_id;
-				r["result"] = false;
-				r["error"] = json::object({{"message", "Invalid share"}});
-				send_json(r);
-				server_->stratum_rejected_shares_total_.fetch_add(1, std::memory_order_relaxed);
-				++stat_.rejected_submit_count;
-				return;
-			}
-			job_copy = it->second;
+		if (last_submit_job_id_ != current_job_.job_id || current_job_.job_id.empty()) {
+			json r;
+			r["jsonrpc"] = "2.0";
+			r["id"] = rpc_id;
+			r["result"] = false;
+			r["error"] = json::object({{"message", "Invalid share"}});
+			send_json(r);
+			server_->stratum_rejected_shares_total_.fetch_add(1, std::memory_order_relaxed);
+			++stat_.rejected_submit_count;
+			return;
 		}
+		StratumJob job_copy = current_job_;
 
 		const std::string dedup_key = last_submit_worker_ + "|" + last_submit_job_id_ + "|" + last_submit_extranonce2_
 			+ "|" + last_submit_ntime_ + "|" + last_submit_nonce_;
@@ -514,6 +570,16 @@ private:
 
 	friend class StratumAsioServer;
 
+	void sync_current_job(const StratumJob& j) { current_job_ = j; }
+
+	void promote_authorized_to_active()
+	{
+		if (state_ == State::AUTHORIZED)
+			state_ = State::ACTIVE;
+	}
+
+	StratumJob current_job_;
+
 	std::string last_submit_worker_;
 	std::string last_submit_job_id_;
 	std::string last_submit_extranonce2_;
@@ -562,9 +628,47 @@ StratumAsioServer::~StratumAsioServer()
 
 void StratumAsioServer::setJob(const StratumJob& job)
 {
-	std::lock_guard<std::mutex> lock(job_mutex_);
-	current_job_ = job;
-	job_map_[job.job_id] = job;
+	asio::post(io_context_, [this, job]() {
+		{
+			std::lock_guard<std::mutex> jk(job_mutex_);
+			current_job_ = job;
+			current_job_id_ = job.job_id;
+		}
+		{
+			std::lock_guard<std::mutex> sk(sessions_mutex_);
+			for (const auto& s : sessions_)
+				s->sync_current_job(job);
+		}
+		if (job.job_id.empty())
+			return;
+		const std::string line = mining_notify_wire_line(job);
+		broadcast_job_on_io(line);
+	});
+}
+
+void StratumAsioServer::broadcast_job_on_io(std::string line)
+{
+	if (line.empty())
+		return;
+	if (line.back() != '\n')
+		line.push_back('\n');
+	std::vector<std::shared_ptr<Session>> snap;
+	{
+		std::lock_guard<std::mutex> lk(sessions_mutex_);
+		snap = sessions_;
+	}
+	for (const auto& s : snap) {
+		if (!s)
+			continue;
+		const Session::State st = s->state();
+		if (st == Session::State::INIT || st == Session::State::SUBSCRIBE)
+			continue;
+		if (st == Session::State::AUTHORIZED)
+			s->promote_authorized_to_active();
+		if (s->state() != Session::State::ACTIVE)
+			continue;
+		s->send_raw(line);
+	}
 }
 
 double StratumAsioServer::ema_interval_floor_sec() const
@@ -794,11 +898,9 @@ void StratumAsioServer::request_detach(Session* raw)
 void StratumAsioServer::detach_session_on_ioc(Session* raw)
 {
 	std::lock_guard<std::mutex> lock(sessions_mutex_);
-	const auto it = std::find_if(sessions_.begin(), sessions_.end(),
-		[raw](const std::shared_ptr<Session>& p) { return p.get() == raw; });
-	if (it == sessions_.end())
-		return;
-	sessions_.erase(it);
+	sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(),
+				  [raw](const std::shared_ptr<Session>& p) { return p.get() == raw; }),
+		sessions_.end());
 }
 
 void StratumAsioServer::stop()
@@ -833,13 +935,167 @@ void StratumAsioServer::broadcast_job(const std::string& job_json)
 {
 	std::string line = ensure_line(job_json);
 	asio::post(io_context_, [this, line = std::move(line)]() mutable {
-		std::lock_guard<std::mutex> lock(sessions_mutex_);
-		for (auto& s : sessions_) {
-			if (s->state() == Session::State::INIT)
-				continue;
-			s->enqueue_write(std::string(line));
-		}
+		broadcast_job_on_io(std::move(line));
 	});
+}
+
+StratumAsioStats StratumAsioServer::getStats() const
+{
+	StratumAsioStats o;
+	o.accepted_shares_total = getStratumAcceptedSharesTotal();
+	o.rejected_shares_total = getStratumRejectedSharesTotal();
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	for (const auto& p : sessions_) {
+		if (p && p->state() == Session::State::ACTIVE)
+			++o.active_sessions;
+	}
+	return o;
+}
+
+uint32_t StratumAsioServer::connectionCount() const
+{
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	return static_cast<uint32_t>(sessions_.size());
+}
+
+uint32_t StratumAsioServer::authorizedSessionCount() const
+{
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	uint32_t n = 0;
+	for (const auto& p : sessions_) {
+		if (!p)
+			continue;
+		const Session::State st = p->state();
+		if (st == Session::State::AUTHORIZED || st == Session::State::ACTIVE) {
+			if (!p->worker_name_.empty())
+				++n;
+		}
+	}
+	return n;
+}
+
+std::vector<std::string> StratumAsioServer::getWorkers() const
+{
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	std::unordered_set<std::string> seen;
+	std::vector<std::string> out;
+	for (const auto& p : sessions_) {
+		if (!p)
+			continue;
+		const Session::State st = p->state();
+		if (st != Session::State::AUTHORIZED && st != Session::State::ACTIVE)
+			continue;
+		if (p->worker_name_.empty())
+			continue;
+		if (seen.insert(p->worker_name_).second)
+			out.push_back(p->worker_name_);
+	}
+	return out;
+}
+
+int64_t StratumAsioServer::getLastCoinbaseValueSats() const
+{
+	std::lock_guard<std::mutex> lk(job_mutex_);
+	return current_job_.coinbase_value_sats;
+}
+
+uint32_t StratumAsioServer::getLastTemplateBitsCompact() const
+{
+	std::lock_guard<std::mutex> lk(job_mutex_);
+	return current_job_.job_id.empty() ? 0u : current_job_.nbits;
+}
+
+double StratumAsioServer::getPoolHashrateEstimateHs() const
+{
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	const double ema_floor = ema_interval_floor_sec();
+	double sum = 0.0;
+	for (const auto& p : sessions_) {
+		if (!p)
+			continue;
+		if (p->worker_name_.empty())
+			continue;
+		const Session::FdStat& fs = p->stat_;
+		const double d = p->difficulty_;
+		if (fs.ema_interval_sec > 0.0) {
+			const double ema = std::max(fs.ema_interval_sec, ema_floor);
+			sum += d * hash_per_share_unit() / ema;
+		} else if (fs.submit_any_ema_interval_sec > 0.0) {
+			const double ema = std::max(fs.submit_any_ema_interval_sec, ema_floor);
+			sum += d * hash_per_share_unit() / ema;
+		}
+	}
+	return sum;
+}
+
+std::vector<StratumWorkerUiRow> StratumAsioServer::getWorkerUiRows() const
+{
+	std::lock_guard<std::mutex> lk(sessions_mutex_);
+	const double ema_floor = ema_interval_floor_sec();
+	std::unordered_map<std::string, StratumWorkerUiRow> agg;
+	std::unordered_map<std::string, int> merge_count;
+	std::unordered_map<std::string, bool> worker_has_accepted_hr;
+	std::unordered_map<std::string, uint64_t> worker_accept_cnt;
+	std::unordered_map<std::string, uint64_t> worker_reject_cnt;
+	double pool_hr = 0.0;
+	for (const auto& p : sessions_) {
+		if (!p)
+			continue;
+		if (p->worker_name_.empty())
+			continue;
+		const Session::FdStat& fs = p->stat_;
+		const double d = p->difficulty_;
+		double hr = 0.0;
+		double ema_vis = 0.0;
+		if (fs.ema_interval_sec > 0.0) {
+			const double ema = std::max(fs.ema_interval_sec, ema_floor);
+			ema_vis = ema;
+			hr = d * hash_per_share_unit() / ema;
+			if (hr > 0.0)
+				worker_has_accepted_hr[p->worker_name_] = true;
+		} else if (fs.submit_any_ema_interval_sec > 0.0) {
+			const double ema = std::max(fs.submit_any_ema_interval_sec, ema_floor);
+			ema_vis = ema;
+			hr = d * hash_per_share_unit() / ema;
+		}
+		pool_hr += hr;
+		const auto su = splitStratumUser(p->worker_name_);
+		auto& row = agg[p->worker_name_];
+		if (row.full_user.empty()) {
+			row.full_user = p->worker_name_;
+			row.address_base = su.address_base;
+			row.worker_label = su.worker_label;
+		}
+		int& mc = merge_count[p->worker_name_];
+		mc += 1;
+		row.hashrate_hs += hr;
+		worker_accept_cnt[p->worker_name_] += fs.accepted_submit_count;
+		worker_reject_cnt[p->worker_name_] += fs.rejected_submit_count;
+		row.share_difficulty = (row.share_difficulty * static_cast<double>(mc - 1) + d) / static_cast<double>(mc);
+		row.time_to_share_sec =
+			(row.time_to_share_sec * static_cast<double>(mc - 1) + ema_vis) / static_cast<double>(mc);
+	}
+	std::vector<StratumWorkerUiRow> out;
+	out.reserve(agg.size());
+	for (auto& kv : agg) {
+		if (worker_has_accepted_hr[kv.first])
+			kv.second.hashrate_is_submit_estimate = false;
+		else if (kv.second.hashrate_hs > 0.0)
+			kv.second.hashrate_is_submit_estimate = true;
+		if (pool_hr > 0.0)
+			kv.second.predicted_payout_frac = kv.second.hashrate_hs / pool_hr;
+		else
+			kv.second.predicted_payout_frac = 0.0;
+		const uint64_t a = worker_accept_cnt[kv.first];
+		const uint64_t r = worker_reject_cnt[kv.first];
+		const uint64_t t = a + r;
+		if (t > 0) {
+			kv.second.doa_frac = static_cast<double>(r) / static_cast<double>(t);
+			kv.second.doa_hashrate_hs = kv.second.hashrate_hs * kv.second.doa_frac;
+		}
+		out.push_back(std::move(kv.second));
+	}
+	return out;
 }
 
 } // namespace p2pool

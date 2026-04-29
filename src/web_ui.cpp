@@ -221,7 +221,7 @@ static std::string buildClassicMinersHtml(const WebUiStats& s) {
 static std::mutex g_stats_rl_mu;
 static std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> g_stats_rl;
 
-/** Публичный префикс веба за nginx (например /bch). Stratum остаётся на stratum_port. */
+/** Публичный префикс веба за reverse proxy (например /bch). Stratum остаётся на stratum_port. */
 static std::string httpWebRootPrefix() {
     const char* e = std::getenv("P2POOL_HTTP_ROOT");
     if (!e || !*e) return {};
@@ -416,7 +416,7 @@ std::string localListenerHostOrEmpty(int fd) {
 #endif
 }
 
-/** За nginx: лимит /stats по реальному клиенту, не по 127.0.0.1. */
+/** За reverse proxy: лимит /stats по X-Forwarded-For / X-Real-IP / сокету (не только 127.0.0.1). */
 static std::string clientIpForRateLimit(const std::string& request, int fd) {
     auto grab = [](const std::string& req, const char* needle) -> std::string {
         size_t p = req.find(needle);
@@ -439,11 +439,11 @@ static std::string clientIpForRateLimit(const std::string& request, int fd) {
     return remoteIpv4FromFd(fd);
 }
 
-/** Лендинг nginx :80 — с пула по IP или по домену. */
+/** Базовый URL лендинга (пул по IP или домену); при path-prefix навигации — тот же хост. */
 std::string landingPageUrl(const std::string& host) {
     if (host == "p2pool.ru" || host == "www.p2pool.ru")
         return "https://p2pool.ru/";
-    if (host == "109.173.40.62")
+    if (host == "<SERVER_PUBLIC_IP_A>")
         return "https://p2pool.ru/";
     if (host == "192.168.99.30")
         return "http://192.168.99.30/";
@@ -460,7 +460,7 @@ std::string landingPageUrl(const std::string& host) {
     return "http://" + host + "/";
 }
 
-/** Меню пулов: при P2POOL_HTTP_ROOT — абсолютные URL на лендинг nginx (…/btc/), иначе порты; Skein — :5029. */
+/** Меню пулов: при P2POOL_HTTP_ROOT — абсолютные URL на лендинг (…/btc/), иначе прямые порты как у Python p2pool; Skein — :5029. */
 void appendPoolNavRow(std::ostringstream& o, const std::string& host, const std::string& net,
                       uint16_t pool_stratum_port) {
     const std::string home = landingPageUrl(host);
@@ -933,7 +933,7 @@ void WebUi::handleClient(int fd) {
             } catch (...) {
                 s = WebUiStats();
             }
-            // DGB has two entrypoints (:5027 sha256 and :5025 scrypt via nginx stream).
+            // DGB: два процесса (5027 sha256, 5025 scrypt); Host из запроса выбирает активную вкладку.
             // Use requested Host port to render correct active tab and POOL port.
             if (s.network_name == "digibyte" && (host_port == 5025 || host_port == 5027)) {
                 s.stratum_port = host_port;
@@ -1107,7 +1107,7 @@ std::string WebUi::buildHtml(const WebUiStats& s, const std::string& host) {
     if (!httpWebRootPrefix().empty()) {
         const char* scheme = (host == "p2pool.ru" || host == "www.p2pool.ru") ? "https" : "http";
         o << "<p style=\"font-size:0.8rem;margin-top:0.35rem;color:var(--muted)\"><strong>Веб-интерфейс:</strong> <code>" << scheme << "://" << host << httpWebRootPrefix()
-          << "/</code> (Stratum остаётся на порту выше; веб через nginx).</p>";
+          << "/</code> (Stratum на порту выше; веб за префиксом прокси — см. <code>P2POOL_HTTP_ROOT</code>).</p>";
     }
     o << "<p style=\"font-size:0.8rem;margin-top:0.5rem;color:var(--muted)\">USER: только адрес выплат или <code>Адрес.worker</code> / <code>Адрес.1</code> (имя воркера после первой точки; внутри адреса точек нет). Стартовая сложность: <code>stratum_difficulty</code> в config. "
       << (s.vardiff_enabled

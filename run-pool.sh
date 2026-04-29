@@ -11,7 +11,8 @@
 #   P2POOL_MIN_ACCEPTED_SHARE_INTERVAL_MS=        — мин. интервал между шарами для EMA (мс)
 
 set -e
-NET="${1:?Usage: run-pool.sh bitcoin|litecoin|bitcoincash|digibyte|dash}"
+NET="${1:?Usage: run-pool.sh bitcoin|litecoin|bitcoincash|digibyte|dash [extra p2pool-cc args...]}"
+shift || true
 DIR="$(cd "$(dirname "$0")" && pwd)"
 if [[ "$NET" == "dash_testnet" ]]; then
   echo "dash_testnet отключён (только mainnet). См. config/dash_testnet.conf.example при необходимости локальных тестов." >&2
@@ -75,4 +76,5 @@ for ap in "${add_peers[@]}"; do
   args+=(--add-peer "$ap")
 done
 
-exec "$BIN" "${args[@]}"
+# Extra CLI args (e.g. --stratum-port / --web-port from systemd) override config when passed last.
+exec "$BIN" "${args[@]}" "$@"

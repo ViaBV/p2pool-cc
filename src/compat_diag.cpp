@@ -56,7 +56,7 @@ std::string advertised_ipv4_hint_for_banner() {
     return "127.0.0.1";
 }
 
-void print_network_startup_banner(const NetConfig& net, uint16_t p2p_listen_port, uint16_t stratum_port) {
+void print_network_startup_banner(const NetConfig& net, uint16_t p2p_listen_port, uint16_t stratum_port, uint16_t web_port) {
     const std::string ext = advertised_ipv4_hint_for_banner();
     std::cerr << "[NETWORK] Network: " << net.name << '\n';
     std::cerr << "[NETWORK] PREFIX: " << bytes_to_hex_lower(net.p2p_prefix.data(), net.p2p_prefix.size()) << '\n';
@@ -64,7 +64,12 @@ void print_network_startup_banner(const NetConfig& net, uint16_t p2p_listen_port
     std::cerr << "[NETWORK] PROTOCOL_VERSION: " << net.protocol_version << '\n';
     std::cerr << "[NETWORK] MIN_PROTOCOL_VERSION: " << net.min_protocol_version << '\n';
     std::cerr << "[NETWORK] P2P listening on: 0.0.0.0:" << p2p_listen_port << '\n';
-    std::cerr << "[NETWORK] Stratum+Web port: " << stratum_port << '\n';
+    if (web_port != stratum_port) {
+        std::cerr << "[NETWORK] Stratum port: " << stratum_port << " (TCP mining only)\n";
+        std::cerr << "[NETWORK] Web UI port: " << web_port << " (HTTP /stats etc., split from Stratum)\n";
+    } else {
+        std::cerr << "[NETWORK] Stratum+Web port: " << stratum_port << '\n';
+    }
     std::cerr << "[NETWORK] External IP: " << ext
               << " (from P2POOL_PUBLIC_IP or detected; used in P2P version addr_from)\n";
     std::cerr << "[NETWORK] SHARE_PERIOD: " << net.p2pool.share_period_sec << " (Python bitcoincash: 60)\n";
@@ -115,13 +120,15 @@ std::string build_debug_sharechain_json(const ShareTracker& tracker, const NetCo
     return o.str();
 }
 
-std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uint16_t stratum_port) {
+std::string build_debug_config_json(const NetConfig& net, uint16_t p2p_port, uint16_t stratum_port, uint16_t web_port) {
     std::ostringstream o;
     o << '{';
     o << "\"version\":\"0.1.0\"";
     o << ",\"network\":\"" << net.name << '"';
     o << ",\"p2p_port\":" << p2p_port;
     o << ",\"stratum_port\":" << stratum_port;
+    o << ",\"web_port\":" << web_port;
+    o << ",\"split_http_stratum\":" << (web_port != stratum_port ? "true" : "false");
     o << ",\"prefix\":\"" << bytes_to_hex_lower(net.p2p_prefix.data(), net.p2p_prefix.size()) << '"';
     o << ",\"identifier\":\"" << bytes_to_hex_lower(net.identifier.data(), net.identifier.size()) << '"';
     o << ",\"protocol_version\":" << net.protocol_version;

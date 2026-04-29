@@ -16,7 +16,7 @@ static NetConfig s_bitcoin{
     {0xfc, 0x70, 0x03, 0x5c, 0x7a, 0x81, 0xbc, 0x6f},  // IDENTIFIER (Python)
     0x00,   // address_version_p2pkh (Bitcoin mainnet)
     0x05,   // address_version_p2sh  (Bitcoin mainnet, 3...)
-    {{"79.120.66.81", 9333}, {"194.190.64.146", 9333}, {"ml.toom.im", 9333}, {"ml.toom.im", 9336}, {"crypto.office-on-the.net", 9333}, {"btc-fork.coinpool.pw", 9335},
+    {{"<SERVER_PUBLIC_IP_B>", 9333}, {"<SERVER_PUBLIC_IP_C>", 9333}, {"ml.toom.im", 9333}, {"ml.toom.im", 9336}, {"crypto.office-on-the.net", 9333}, {"btc-fork.coinpool.pw", 9335},
      {"93.77.99.166", 9333}, {"whortonda.noip.me", 9333}, {"seeds.p2pool.io", 9333}},
     3301, 3300,   // Python/jtoomim p2pool network
     {30, 200, 3, 8640, 32},  // p2pool networks/bitcoin.py
@@ -37,7 +37,7 @@ static NetConfig s_litecoin{
     0x32,   // address_version_p2sh  (Litecoin mainnet, M...)
     // 9339: тот же хост, если 9338 занят (напр. BCH stratum) — см. config/litecoin.conf
     {{"31.25.241.224", 9338}, {"5.188.104.245", 9338}, {"66.151.242.154", 9338}, {"83.221.211.116", 9338}, {"5.79.172.43", 9338},
-     {"79.120.66.81", 9338}, {"79.120.66.81", 9339}, {"194.190.64.146", 9338}, {"crypto.office-on-the.net", 9338}, {"ltc.p2pool.leblancnet.us", 9338}, {"litecoin-p2pool.com", 9338}, {"forre.st", 9338},
+     {"<SERVER_PUBLIC_IP_B>", 9338}, {"<SERVER_PUBLIC_IP_B>", 9339}, {"<SERVER_PUBLIC_IP_C>", 9338}, {"crypto.office-on-the.net", 9338}, {"ltc.p2pool.leblancnet.us", 9338}, {"litecoin-p2pool.com", 9338}, {"forre.st", 9338},
      {"p2pool.space", 9338}},
     3301, 3300,
     {15, 200, 3, 8640, 20},  // p2pool networks/litecoin.py
@@ -56,7 +56,7 @@ static NetConfig s_digibyte{
     {0x48, 0xa4, 0xeb, 0xc3, 0x1b, 0x79, 0x81, 0x15},  // IDENTIFIER (mcpool p2pool-dgb)
     0x1e,   // address_version_p2pkh (DGB legacy D...)
     0x3f,   // address_version_p2sh  (DGB legacy S...)
-    {{"79.120.66.81", 8022}, {"194.190.64.146", 8022}, {"dgb.mastercryptopool.net", 8022}, {"dgb2.mastercryptopool.net", 8022}, {"dgb3.mastercryptopool.net", 8022}, {"p2pool.e-pool.net", 29922}},
+    {{"<SERVER_PUBLIC_IP_B>", 8022}, {"<SERVER_PUBLIC_IP_C>", 8022}, {"dgb.mastercryptopool.net", 8022}, {"dgb2.mastercryptopool.net", 8022}, {"dgb3.mastercryptopool.net", 8022}, {"p2pool.e-pool.net", 29922}},
     3301, 3300,
     {10, 20, 50, 4320, 20},  // mcpool p2pool-dgb networks/digibyte.py
     33, 17
@@ -75,7 +75,7 @@ static NetConfig s_dash{
     0x4c,   // address_version_p2pkh (DASH X...)
     0x10,   // address_version_p2sh  (DASH legacy 7...)
     {{"31.25.241.224", 8999}, {"5.188.104.245", 8999}, {"66.151.242.154", 8999}, {"83.221.211.116", 8999},
-     {"79.120.66.81", 8999}, {"194.190.64.146", 8999}, {"crypto.office-on-the.net", 8999}, {"p2pool.2sar.ru", 8999}, {"dash01.p2poolmining.us", 8999}, {"dash02.p2poolmining.us", 8999}},
+     {"<SERVER_PUBLIC_IP_B>", 8999}, {"<SERVER_PUBLIC_IP_C>", 8999}, {"crypto.office-on-the.net", 8999}, {"p2pool.2sar.ru", 8999}, {"dash01.p2poolmining.us", 8999}, {"dash02.p2poolmining.us", 8999}},
     3301, 3300,
     {20, 100, 10, 4320, 20},  // dashpay/p2pool-dash networks/dash.py (Share 16 / X11)
     16, 0
@@ -113,13 +113,13 @@ static NetConfig s_bitcoincash{
     0x00,   // address_version_p2pkh (BCH legacy 1...)
     0x05,   // address_version_p2sh  (BCH legacy 3...)
     // jtoomim/p2pool networks/bitcoincash.py BOOTSTRAP_ADDRS + проверенные хосты; IP — запас если DNS недоступен.
-    // UI http://79.120.66.81:9338/static/ — тот же узел; P2P только :9349 (см. outbound приоритет в p2p_server.cpp).
-    {{"p2p-spb.xyz", 9349}, {"p2pool-bch.altcoin.site", 9349}, {"79.120.66.81", 9349}, {"woff.toom.im", 9349},
+    // UI http://<SERVER_PUBLIC_IP_B>:9338/static/ — тот же узел; P2P только :9349 (см. outbound приоритет в p2p_server.cpp).
+    {{"p2p-spb.xyz", 9349}, {"p2pool-bch.altcoin.site", 9349}, {"<SERVER_PUBLIC_IP_B>", 9349}, {"woff.toom.im", 9349},
      {"crypto.office-on-the.net", 9349}, {"31.25.241.224", 9349}, {"5.188.104.245", 9349}, {"66.151.242.154", 9349},
-     {"83.221.211.116", 9349}, {"194.190.64.146", 9349}, {"ml.toom.im", 9349}, {"bch.p2pool.leblancnet.us", 9349},
+     {"83.221.211.116", 9349}, {"<SERVER_PUBLIC_IP_C>", 9349}, {"ml.toom.im", 9349}, {"bch.p2pool.leblancnet.us", 9349},
      {"siberia.mine.nu", 9349}},
-    /* Объявляем 3502: jtoomim поднимает net.MINIMUM_PROTOCOL_VERSION до 3500 (PaddingBugfixShare), иначе «peer too old» и обрыв TCP.
-     * min 1400: входящие к cc со старым version (например 1700/3301) всё ещё принимаем; исходящий version в sendVersion = protocol_version. */
+    /* 3502: сетевой стандарт для BCH jtoomim sharechain; min 1400 сохраняем для входящей совместимости.
+     * В mixed-сетях сниженный version и/или нестандартный gentx (operator fee) могут увести в отдельный сегмент. */
     3502, 1400,
     {60, 200, 3, 4320, 32},  // jtoomim/p2pool networks/bitcoincash.py
     33, 0   // NewShare без segwit_data (в bitcoincash.py нет SEGWIT_ACTIVATION_VERSION)

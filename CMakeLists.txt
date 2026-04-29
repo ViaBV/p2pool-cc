@@ -120,6 +120,16 @@ if(P2POOL_BUILD_TESTS)
         target_link_libraries(asio_echo_server PRIVATE p2pool_standalone_asio)
         add_test(NAME asio_echo_server COMMAND asio_echo_server --self-test)
     endif()
+
+    if(NOT WIN32 AND P2POOL_USE_STANDALONE_ASIO)
+        find_program(PYTHON3_EXECUTABLE NAMES python3 python)
+        if(PYTHON3_EXECUTABLE)
+            add_test(
+                NAME stratum_load_smoke
+                COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_stratum_load_smoke.sh $<TARGET_FILE:p2pool-cc>
+                WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+        endif()
+    endif()
 endif()
 
 if(NOT WIN32)

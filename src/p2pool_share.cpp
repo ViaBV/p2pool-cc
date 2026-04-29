@@ -536,6 +536,94 @@ static bool next_parent_with_fallback(const ShareTracker& tracker, const uint256
     return false;
 }
 
+static int operator_fee_pct_from_env() {
+    const char* e = std::getenv("P2POOL_OPERATOR_FEE_PCT");
+    if (!e || !*e) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    if (v <= 0) return 0;
+    if (v > 50) return 50;
+    return static_cast<int>(v);
+}
+
+static std::string operator_fee_address_string(const WorkConfig& wc) {
+    if (const char* e = std::getenv("P2POOL_OPERATOR_ADDRESS"))
+        if (e[0] != '\0') return std::string(e);
+    return wc.payout_address;
+}
+
+/** Extra P2PKH output: pct% of current non-donation gentx outputs, taken proportionally (integer floors). */
+static void apply_operator_fee_to_gentx_amounts(const NetConfig* net, const WorkConfig& wc, int64_t coinbase_value,
+                                                std::map<std::vector<uint8_t>, int64_t>& amounts,
+                                                const std::vector<uint8_t>& don_script) {
+    const int pct = operator_fee_pct_from_env();
+    if (pct <= 0 || !net) return;
+
+    int64_t gross_non_don = 0;
+    for (const auto& pr : amounts) {
+        if (pr.first != don_script) gross_non_don += pr.second;
+    }
+    if (gross_non_don <= 0) return;
+
+    int64_t op_fee = (gross_non_don * static_cast<int64_t>(pct)) / 100;
+    if (op_fee <= 0) return;
+    if (op_fee >= gross_non_don) {
+        if (payout_diag_log_enabled())
+            std::cerr << "[PAYOUT] operator fee skipped: gross_non_don=" << gross_non_don << " op_fee=" << op_fee << '\n';
+        return;
+    }
+
+    const std::string op_addr = operator_fee_address_string(wc);
+    std::vector<uint8_t> op_script;
+    {
+        WorkConfig tmp;
+        tmp.payout_address = op_addr;
+        tmp.fallback_address.clear();
+        tmp.payout_pubkey_hash_hex.clear();
+        std::array<uint8_t, 20> h{};
+        if (!payout_pubkey_hash160_from_work_config(net, tmp, h)) {
+            std::cerr << "[PAYOUT] P2POOL_OPERATOR_FEE_PCT=" << pct
+                      << "% but operator address invalid (set P2POOL_OPERATOR_ADDRESS or --address)\n";
+            return;
+        }
+        op_script = script_p2pkh20(h);
+    }
+    if (op_script == don_script) {
+        std::cerr << "[PAYOUT] operator fee skipped: operator script equals DONATION_SCRIPT\n";
+        return;
+    }
+
+    const int64_t aim_non_don = gross_non_don - op_fee;
+    for (auto& pr : amounts) {
+        if (pr.first == don_script) continue;
+        pr.second = (pr.second * static_cast<int64_t>(100 - pct)) / 100;
+    }
+    int64_t new_sum = 0;
+    for (const auto& pr : amounts) {
+        if (pr.first != don_script) new_sum += pr.second;
+    }
+    int64_t dust = aim_non_don - new_sum;
+    if (dust != 0) {
+        for (auto& pr : amounts) {
+            if (pr.first == don_script) continue;
+            pr.second += dust;
+            break;
+        }
+    }
+
+    amounts[op_script] += op_fee;
+
+    int64_t ssum_nd = 0;
+    for (const auto& pr : amounts) {
+        if (pr.first != don_script) ssum_nd += pr.second;
+    }
+    amounts[don_script] = coinbase_value - ssum_nd;
+
+    if (payout_diag_log_enabled()) {
+        std::cerr << "[PAYOUT] operator fee applied: pct=" << pct << "% op_fee_sats=" << op_fee
+                  << " coinbase_sats=" << coinbase_value << " donation_out_sats=" << amounts[don_script] << '\n';
+    }
+}
+
 std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net, const WorkConfig& wc,
                                            ShareTracker& tracker, double* out_rpc_ms) {
     if (!net) return std::nullopt;
@@ -725,6 +813,8 @@ std::optional<StratumJob> fetch_job_p2pool(RpcClient& rpc, const NetConfig* net,
     int64_t ssum = 0;
     for (const auto& pr : amounts) ssum += pr.second;
     amounts[don_script] = amounts[don_script] + (tmpl->coinbase_value - ssum);
+
+    apply_operator_fee_to_gentx_amounts(net, wc, tmpl->coinbase_value, amounts, don_script);
 
     std::vector<std::vector<uint8_t>> dests;
     for (const auto& pr : amounts)
@@ -1793,5 +1883,7 @@ std::vector<SharechainMinerHashrateRow> estimate_sharechain_miner_hashrates(cons
     }
     return out;
 }
+
+int operator_fee_percent_for_stats() { return operator_fee_pct_from_env(); }
 
 } // namespace p2pool

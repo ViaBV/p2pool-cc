@@ -1,8 +1,30 @@
 # Рабочий режим p2pool-cc (mainnet)
 
-## Веб через nginx (рекомендуется под большой Stratum-трафик)
+## Режим по умолчанию: один порт Stratum + веб (как Python p2pool)
 
-При заданном в systemd **`P2POOL_HTTP_ROOT=/bch`** (и аналогично `/btc/`, `/ltc/`, …) HTML и JSON `/stats` указывают публичные ссылки на **тот же хост**, путь `/bch/`, а **Stratum остаётся** `stratum+tcp://<хост>:9338`. На nginx: `include snippets/p2pool-cc-web-paths.conf` — см. `/root/p2pool/nginx-snippets/p2pool-cc-web-paths.conf`. **DigiByte Skein** (Python, :5029) без этого префикса.
+Как в классическом **Python p2pool**, процесс слушает **один TCP-порт**: на нём и **Stratum** (`mining.*`), и **HTTP** (`/`, `/stats`, …). **Отдельный nginx не нужен** — браузер и майнер ходят напрямую на `http://HOST:PORT/` и `stratum+tcp://HOST:PORT`.
+
+По сравнению с типичным Python-стеком (Twisted + один поток / ограниченный async), в **p2pool-cc** уже есть, например:
+
+- **Ограниченный пул потоков** на приём Stratum-сессий (`P2POOL_STRATUM_IO_THREADS`, `P2POOL_STRATUM_ACCEPT_QUEUE` в `main.cpp`) вместо неограниченного `std::thread(...).detach()` на каждый connect.
+- **P2P ingest pool** (`P2pServer`) для тяжёлой обработки шар с сети.
+- **Юнит-тесты** инфраструктуры: `ctest -R thread_pool` (сборка с `P2POOL_BUILD_TESTS=ON`, по умолчанию включено).
+
+Дальнейшее усиление под экстремальный PH/s — **async Stratum (Asio)** при **`P2POOL_STRATUM_ASIO=1`** (см. **`docs/STRATUM_ASIO.md`**); тяжёлая часть после приёма шары (`share_tracker.add` + P2P broadcast) уже выносится в фоновый пул: **`P2POOL_STRATUM_SHARE_POST_THREADS`**, **`P2POOL_STRATUM_SHARE_POST_QUEUE`**.
+
+### Раздельные порты Stratum и Web (снижает «захлёбывание» `/stats`)
+
+Если в `config/*.conf` задать **`web_port`** отличным от **`stratum_port`** (или передать `--web-port` и `--stratum-port` вручную), процесс поднимает **два listen-сокета**: майнинг только на Stratum-порту, HTTP (`/stats`, UI) — на web-порту. Майнерам указывайте `stratum+tcp://HOST:STRATUM_PORT`; мониторинг и браузер — `http://HOST:WEB_PORT/stats`.
+
+Пулы потоков: **`P2POOL_WEB_IO_THREADS`**, **`P2POOL_WEB_ACCEPT_QUEUE`** (HTTP), плюс уже существующие **`P2POOL_STRATUM_IO_THREADS`**, **`P2POOL_STRATUM_ACCEPT_QUEUE`**.
+
+Скрипт **`scripts/p2pool-healthcheck-all.sh`** при раздельных портах должен дергать URL **`http://127.0.0.1:<web_port>/stats`**, а не Stratum-порт. Для BTC по умолчанию остаётся `:9334` (совмещённый режим).
+
+## Опционально: префикс URL за reverse proxy (`P2POOL_HTTP_ROOT`)
+
+Если перед пулом стоит **любой** reverse proxy (nginx, Caddy, Traefik и т.д.) и внешний путь вида `/bch/`, задайте в окружении **`P2POOL_HTTP_ROOT=/bch`**. Тогда HTML/JSON со ссылками используют этот префикс на том же хосте, а **Stratum по-прежнему** на прямом порту узла, например `stratum+tcp://<хост>:9338`. Настройка маршрутизации на стороне прокси — на усмотрение оператора (отдельный `stream` для Stratum, path-based routing для HTTP и т.д.).
+
+**DigiByte Skein** (порт :5029 в таблице ниже) часто поднимают отдельным процессом — префикс к нему может не применяться.
 
 ## Сети и порты (Stratum + веб на одном порту)
 
@@ -27,7 +49,7 @@
 Вручную (эквивалент):
 
 ```bash
-cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j"$(nproc)"
+cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j"$(nproc)" && ctest --output-on-failure
 sudo systemctl restart p2pool-cc-btc.service p2pool-cc-ltc.service p2pool-cc-dgb.service p2pool-cc-dash.service p2pool-cc-bch.service
 ```
 
@@ -46,7 +68,19 @@ python3 -u scripts/stratum_smoke_test.py
 
 Переменная `SMOKE_STRATUM_HOST=IP` — если проверяете удалённо.
 
-### 2) Короткий майнинг по очереди (одна NVIDIA)
+### 2) Юнит-тесты (CMake / ctest)
+
+```bash
+cd build && ctest -R thread_pool --output-on-failure
+```
+
+### 2a) Healthcheck (`p2pool-healthcheck-all.sh`)
+
+- Таймаут `curl` к `/stats`: по умолчанию **`P2POOL_HEALTH_MAX_TIME=10`** (сек).
+- Перед рестартом **BTC** скрипт проверяет RPC ноды: **`P2POOL_HEALTH_RPC_CMD_BTC`** (по умолчанию `timeout 8 bitcoin-cli getblockchaininfo`). Если команда **не** выполняется, в лог пишется `daemon_rpc_down skip_pool_restart` и **юнит пула не перезапускается** (проблема на стороне bitcoind).
+- Для **BCH** задайте **`P2POOL_HEALTH_RPC_CMD_BCH`** (например путь к `bitcoin-cli` с `-datadir=…`), иначе логика «не рестартовать при падении ноды» для BCH не включена.
+
+### 3) Короткий майнинг по очереди (одна NVIDIA)
 
 Требуется `/root/miners/wildrig-multi` и OpenCL (`ocl-icd-libopencl1`, `libnvidia-compute-*`).
 
@@ -68,8 +102,8 @@ SMOKE_MINING_SECS=15 /root/p2pool/p2pool-cc/scripts/mining_smoke_all.sh
 
 ## Логи и веб
 
-- Статистика JSON: `http://<хост>:<stratum_port>/stats`
-- UI: тот же порт в браузере.
+- Совмещённый режим: `http://<хост>:<stratum_port>/stats` и тот же порт для Stratum.
+- Раздельные порты: `/stats` и UI на **`web_port`**, Stratum на **`stratum_port`**.
 
 ### Сложность Stratum и UI (частые вопросы)
 

@@ -5,7 +5,7 @@ message, then compare first share wire byte-by-byte.
 
 Usage:
   compare_with_python.py [--port N] HOST_CC HOST_PY
-  compare_with_python.py 109.173.40.62 79.120.66.81
+  compare_with_python.py <SERVER_PUBLIC_IP_A> <SERVER_PUBLIC_IP_B>
 
 Requires TCP reachability to P2P ports (default 9349 for BCH). Not the Stratum port (9338).
 Set P2POOL_PUBLIC_IP to your public IPv4 in the environment if peers reset immediately.

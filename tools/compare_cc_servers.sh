@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Compare /debug/sharechain from two p2pool-cc (or compatible) HTTP endpoints.
 # Usage: compare_cc_servers.sh [URL1] [URL2]
-# Example: ./tools/compare_cc_servers.sh http://79.120.66.81:9338 http://109.173.40.62:9338
+# Example: ./tools/compare_cc_servers.sh http://<SERVER_PUBLIC_IP_B>:9338 http://<SERVER_PUBLIC_IP_A>:9338
 
 set -euo pipefail
 
-URL1="${1:-http://79.120.66.81:9338}"
-URL2="${2:-http://109.173.40.62:9338}"
+URL1="${1:-http://<SERVER_PUBLIC_IP_B>:9338}"
+URL2="${2:-http://<SERVER_PUBLIC_IP_A>:9338}"
 
 path1="${URL1%/}/debug/sharechain"
 path2="${URL2%/}/debug/sharechain"

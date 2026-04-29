@@ -1,4 +1,4 @@
-# Деплой нового p2pool-cc на сервер (79.120.66.81)
+# Деплой нового p2pool-cc на сервер (<SERVER_PUBLIC_IP_B>)
 
 На сервере сейчас запущен **старый** бинарник: в логах видны
 - `P2P: version too old 1700 < 3301` (нужно min 1400)
@@ -12,10 +12,10 @@
 
 ```bash
 # Подставить свой логин и хост сервера
-scp /root/p2pool/p2pool-cc/build/p2pool-cc root@79.120.66.81:/root/p2pool/p2pool-cc/build/p2pool-cc
+scp /root/p2pool/p2pool-cc/build/p2pool-cc root@<SERVER_PUBLIC_IP_B>:/root/p2pool/p2pool-cc/build/p2pool-cc
 ```
 
-На сервере 79.120.66.81:
+На сервере <SERVER_PUBLIC_IP_B>:
 
 ```bash
 cd /root/p2pool/p2pool-cc
@@ -24,9 +24,9 @@ sleep 2
 ./start-all.sh
 ```
 
-## Вариант 2: если код и сборка на том же сервере (79.120.66.81)
+## Вариант 2: если код и сборка на том же сервере (<SERVER_PUBLIC_IP_B>)
 
-Если p2pool-cc уже лежит на 79.120.66.81 и вы там же собираете:
+Если p2pool-cc уже лежит на <SERVER_PUBLIC_IP_B> и вы там же собираете:
 
 ```bash
 cd /root/p2pool/p2pool-cc/build && make -j4
@@ -36,4 +36,4 @@ sleep 2
 ./start-all.sh
 ```
 
-После перезапуска подождите 1–2 минуты и проверьте Node peers на http://79.120.66.81:7903/ и других портах.
+После перезапуска подождите 1–2 минуты и проверьте Node peers на http://<SERVER_PUBLIC_IP_B>:7903/ и других портах.

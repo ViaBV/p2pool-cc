@@ -94,8 +94,10 @@ public:
     /** Handle one connection (for combined stratum+web listener). Caller closes fd after return. */
     void handleOneConnection(int client_fd);
 
+    /** Max simultaneous Stratum TCP sessions (0 = unlimited). Set via P2POOL_STRATUM_MAX_CLIENTS. */
+    uint32_t maxStratumClients() const { return max_stratum_clients_; }
+
 private:
-    void acceptConnections();
     void handleClient(int client_fd);
     std::string processRequest(int client_fd, const std::string& line);
     std::string handleSubscribe(int client_fd);
@@ -160,6 +162,7 @@ private:
     std::unordered_map<int, FdStat> fd_stat_;
     /** Простая защита от duplicate share submit (job_id+extranonce2+ntime+nonce+worker). */
     std::unordered_set<std::string> recent_submit_keys_;
+    uint32_t max_stratum_clients_ = 0;
 };
 
 } // namespace p2pool

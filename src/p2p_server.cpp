@@ -663,7 +663,7 @@ void P2pServer::handleConnection(int fd, bool incoming, const std::string& peer_
     const std::string peer_ip = peer_addr;
     auto should_log_peer_detail = [&](int read_err) {
         if (p2pool_p2p_peer_diag_enabled() || p2pool_p2p_msglog_enabled()) return true;
-        return (!peer_ip.empty() && peer_ip == "79.120.66.81" && (read_err == 1 || read_err == 4 || read_err == 5));
+        return (!peer_ip.empty() && peer_ip == "<SERVER_PUBLIC_IP_B>" && (read_err == 1 || read_err == 4 || read_err == 5));
     };
     if (p2pool_p2p_trace_enabled()) {
         std::cerr << "[P2P] Connected to peer: " << peer_addr << ":" << peer_port
@@ -1817,14 +1817,14 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         // Пробуем все bootstrap за цикл (в случайном порядке), а не один случайный — иначе кластер из 2–3 узлов долго не находится.
-        // Сначала p2p-spb.xyz, затем 79.120.66.81 (классический UI на :9338/static), потом остальные — внутри групп shuffle.
+        // Сначала p2p-spb.xyz, затем <SERVER_PUBLIC_IP_B> (классический UI на :9338/static), потом остальные — внутри групп shuffle.
         std::vector<size_t> order(bootstrap_peers.size());
         std::iota(order.begin(), order.end(), 0);
         const auto spbFirst = [&bootstrap_peers](size_t i) {
             return bootstrap_peers[i].first.find("p2p-spb.xyz") != std::string::npos;
         };
         const auto cust81 = [&bootstrap_peers](size_t i) {
-            return bootstrap_peers[i].first == "79.120.66.81";
+            return bootstrap_peers[i].first == "<SERVER_PUBLIC_IP_B>";
         };
         const auto it_spb = std::partition(order.begin(), order.end(), spbFirst);
         const auto it_81 = std::partition(it_spb, order.end(), cust81);
@@ -1841,12 +1841,12 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
             const auto& peer = bootstrap_peers[k];
             const std::string& host = peer.first;
             uint16_t port = peer.second;
-            const bool diag_peer_79 = (host == "79.120.66.81");
+            const bool diag_peer_79 = (host == "<SERVER_PUBLIC_IP_B>");
             struct addrinfo* res = nullptr;
             const int gai = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res);
             if (gai != 0 || !res) {
                 if (diag_peer_79) {
-                    std::cout << "[DIAG] bootstrap peer 79.120.66.81 skipped: DNS/resolve failed: " << gai_strerror(gai) << std::endl;
+                    std::cout << "[DIAG] bootstrap peer <SERVER_PUBLIC_IP_B> skipped: DNS/resolve failed: " << gai_strerror(gai) << std::endl;
                 }
                 ++dns_fail;
                 static std::mutex log_mu;
@@ -1868,7 +1868,7 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                 auto* sin = reinterpret_cast<struct sockaddr_in*>(rp->ai_addr);
                 if (skip_bootstrap_dest_addr(sin->sin_addr)) {
                     if (diag_peer_79) {
-                        std::cout << "[DIAG] bootstrap peer 79.120.66.81 filtered by skip_bootstrap_dest_addr (local/self address)"
+                        std::cout << "[DIAG] bootstrap peer <SERVER_PUBLIC_IP_B> filtered by skip_bootstrap_dest_addr (local/self address)"
                                   << std::endl;
                     }
                     ++skipped_local;
@@ -1903,7 +1903,7 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                     }
                     if (already) {
                         if (diag_peer_79) {
-                            std::cout << "[DIAG] bootstrap peer 79.120.66.81 skipped: already connected (by IP match)"
+                            std::cout << "[DIAG] bootstrap peer <SERVER_PUBLIC_IP_B> skipped: already connected (by IP match)"
                                       << std::endl;
                         }
                         continue;
@@ -1918,7 +1918,7 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                     std::cerr << "[P2P] Attempting to connect to peer: " << ip_str << ":" << port << '\n';
                 if (connect(cfd, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) != 0) {
                     if (diag_peer_79) {
-                        std::cout << "[DIAG] bootstrap peer 79.120.66.81 connect failed: " << std::strerror(errno) << std::endl;
+                        std::cout << "[DIAG] bootstrap peer <SERVER_PUBLIC_IP_B> connect failed: " << std::strerror(errno) << std::endl;
                     }
                     ++connect_fail;
                     const int conn_err = errno;
@@ -1949,7 +1949,7 @@ void P2pServer::outboundLoop(const std::vector<std::pair<std::string, uint16_t>>
                 P2POOL_SETSOCKOPT(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv_read, sizeof(tv_read));
                 std::cout << "P2P: outbound to " << host << ":" << port << " (" << ip_str << ")" << std::endl;
                 if (diag_peer_79) {
-                    std::cout << "[DIAG] bootstrap peer 79.120.66.81 connect success: " << ip_str << ":" << port << std::endl;
+                    std::cout << "[DIAG] bootstrap peer <SERVER_PUBLIC_IP_B> connect success: " << ip_str << ":" << port << std::endl;
                 }
                 std::thread(&P2pServer::handleConnection, this, cfd, false, ip_str, port).detach();
                 ++new_sessions;

@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/p2pool-cc
 Environment=P2POOL_MINING_LOG=/var/log/p2pool/mining-bitcoincash.log
+# Раскомментируйте при необходимости on-chain комиссии (все узлы share-сети — те же значения):
+# Environment=P2POOL_OPERATOR_FEE_PCT=1
+# Environment=P2POOL_OPERATOR_ADDRESS=bitcoincash:q...
 ExecStart=/opt/p2pool-cc/run-pool.sh bitcoincash
 Restart=on-failure
 RestartSec=15

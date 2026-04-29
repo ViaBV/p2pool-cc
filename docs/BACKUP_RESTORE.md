@@ -21,7 +21,7 @@
 
 - Linux x86_64, `g++`, `cmake`, `make`, `openssl` dev, `pthread`.
 - Для работы пулов — запущенные full node’ы с RPC (Bitcoin, Litecoin, …) с параметрами как в `config/*.conf`.
-- **Prune:** если в `getblockchaininfo` у ноды `pruned=true`, держите достаточный `prune=` (см. `docs/AI_DEPLOY_79.120.66.81.md`). Слишком маленький prune ломает стабильность.
+- **Prune:** если в `getblockchaininfo` у ноды `pruned=true`, держите достаточный `prune=` (см. `docs/AI_DEPLOY_<SERVER_PUBLIC_IP_B>.md`). Слишком маленький prune ломает стабильность.
 
 ---
 

@@ -5,7 +5,7 @@
 Зависимости: только стандартная библиотека.
 
 Пример (BCH, порт P2P как у jtoomim / p2pool-bch):
-  ./p2p_shares_sniffer.py 79.120.66.81 9349
+  ./p2p_shares_sniffer.py <SERVER_PUBLIC_IP_B> 9349
 
 Переменные окружения:
   P2POOL_PUBLIC_IP  — IPv4 для addr_from в version (по умолчанию 1.1.1.1)

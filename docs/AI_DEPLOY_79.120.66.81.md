@@ -1,6 +1,6 @@
-# AI Deploy Runbook (79.120.66.81)
+# AI Deploy Runbook (<SERVER_PUBLIC_IP_B>)
 
-This runbook is for fully automated deployment of p2pool-cc on server `79.120.66.81` with IP-based configuration only.
+This runbook is for fully automated deployment of p2pool-cc on server `<SERVER_PUBLIC_IP_B>` with IP-based configuration only.
 
 ## 1) Preconditions
 
@@ -32,13 +32,13 @@ Rules:
 
 ## 3) Install archive
 
-Assume archive name is `p2pool-cc-79.120.66.81-<timestamp>.tar.gz`.
+Assume archive name is `p2pool-cc-<SERVER_PUBLIC_IP_B>-<timestamp>.tar.gz`.
 
 ```bash
 mkdir -p /opt
-tar -C /opt -xzf p2pool-cc-79.120.66.81-*.tar.gz
+tar -C /opt -xzf p2pool-cc-<SERVER_PUBLIC_IP_B>-*.tar.gz
 rm -rf /opt/p2pool-cc
-mv /opt/p2pool-cc-79.120.66.81-* /opt/p2pool-cc
+mv /opt/p2pool-cc-<SERVER_PUBLIC_IP_B>-* /opt/p2pool-cc
 chmod +x /opt/p2pool-cc/run-pool.sh
 chmod +x /opt/p2pool-cc/bin/p2pool-cc
 ```
@@ -46,7 +46,7 @@ chmod +x /opt/p2pool-cc/bin/p2pool-cc
 ## 4) Verify config is IP-based only
 
 - In all `/opt/p2pool-cc/config/*.conf`:
-  - `public_ip=79.120.66.81`
+  - `public_ip=<SERVER_PUBLIC_IP_B>`
   - no domain dependency required
 - Keep existing RPC credentials and payout addresses.
 

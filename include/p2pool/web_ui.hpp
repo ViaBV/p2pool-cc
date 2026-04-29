@@ -50,7 +50,7 @@ struct WebUiStats {
     std::string daemon_sync_hint;  // кратко: "синхронизация..." или "OK"
     std::vector<std::string> stratum_workers;  // worker addresses (wallets) from mining.authorize
     double uptime_sec = 0;
-    uint8_t node_fee_pct = 1;    // pool commission %
+    uint8_t node_fee_pct = 0;    // on-chain operator fee % (P2POOL_OPERATOR_FEE_PCT); UI / predicted payout
     uint8_t node_donation_pct = 0; // donation %
     /** Стартовая сложность из config (`stratum_difficulty`); при vardiff сессии меняют difficulty динамически. */
     double stratum_share_difficulty = 1.0;

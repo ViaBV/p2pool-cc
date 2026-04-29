@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT_DIR/build/p2pool-cc"
 OUT_DIR="$ROOT_DIR/dist"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-PKG_NAME="p2pool-cc-79.120.66.81-${STAMP}"
+PKG_NAME="p2pool-cc-<SERVER_PUBLIC_IP_B>-${STAMP}"
 STAGE="$OUT_DIR/$PKG_NAME"
 ARCHIVE="$OUT_DIR/${PKG_NAME}.tar.gz"
 
@@ -23,7 +23,7 @@ cp "$ROOT_DIR/run-pool.sh" "$STAGE/run-pool.sh"
 cp "$ROOT_DIR/start-all.sh" "$STAGE/start-all.sh"
 cp "$ROOT_DIR/config/"*.conf "$STAGE/config/"
 cp "$ROOT_DIR/web/classic/"*.html "$STAGE/web/classic/"
-cp "$ROOT_DIR/docs/AI_DEPLOY_79.120.66.81.md" "$STAGE/docs/"
+cp "$ROOT_DIR/docs/AI_DEPLOY_<SERVER_PUBLIC_IP_B>.md" "$STAGE/docs/"
 
 cat > "$STAGE/systemd/p2pool-cc@.service" <<'EOF'
 [Unit]
