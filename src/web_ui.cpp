@@ -445,8 +445,6 @@ std::string landingPageUrl(const std::string& host) {
         return "https://p2pool.ru/";
     if (host == "<SERVER_PUBLIC_IP_A>")
         return "https://p2pool.ru/";
-    if (host == "192.168.99.30")
-        return "http://192.168.99.30/";
     if (host.rfind("192.168.", 0) == 0 || host.rfind("10.", 0) == 0)
         return "http://" + host + "/";
     if (host.rfind("172.", 0) == 0) {
